@@ -494,7 +494,8 @@ fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
     }
     if items.len() > MAX_BATCH_POINTS {
         return Err(format!(
-            "{ctx}: list of {} meshes exceeds limit ({MAX_BATCH_POINTS})",
+            "{ctx}: list of {} meshes exceeds limit ({MAX_BATCH_POINTS}). \
+             Split into batches of {MAX_BATCH_POINTS} or fewer, or use inst(shape, at=[...]) for repeated copies",
             items.len()
         ));
     }
@@ -1437,7 +1438,7 @@ impl<'a> Parser<'a> {
             // statement itself takes the first two.
             return Err(format!(
                 "line {}: expression nesting exceeds limit ({MAX_PARSE_DEPTH} parser levels). \
-                 Brackets and calls use two levels each, so they can nest about {} deep",
+                 Brackets and calls use two levels each, so they can nest about {} deep; break nested expressions into named _tmp variables",
                 self.line(),
                 MAX_PARSE_DEPTH / 2 - 1
             ));
@@ -1486,7 +1487,8 @@ impl<'a> Parser<'a> {
             let max_stmts = self.scene.max_statements;
             if max_stmts > 0 && self.stmts > max_stmts {
                 return Err(format!(
-                    "script exceeds maximum statement limit ({max_stmts})"
+                    "script exceeds maximum statement limit ({max_stmts}). \
+                     Use list comprehensions, at=[...], inst(), or split across multiple eval calls"
                 ));
             }
             self.parse_stmt()?;
@@ -2317,7 +2319,8 @@ impl<'a> Parser<'a> {
                 self.comp_steps += 1;
                 if self.comp_steps > MAX_TOTAL_COMP_STEPS {
                     return Err(format!(
-                        "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS})"
+                        "{ctx}: total list comprehension iterations exceed limit ({MAX_TOTAL_COMP_STEPS}). \
+                         Reduce nested comprehension size, use array()/radial()/inst(), or split across eval calls"
                     ));
                 }
                 if !unpack {
@@ -2412,13 +2415,15 @@ impl<'a> Parser<'a> {
         let ctx = format!("line {line}: {name}()");
         if self.macro_depth >= MAX_MACRO_DEPTH {
             return Err(format!(
-                "{ctx}: macro call depth exceeds limit ({MAX_MACRO_DEPTH})"
+                "{ctx}: macro call depth exceeds limit ({MAX_MACRO_DEPTH}). \
+                 Check for recursion or flatten nested def calls"
             ));
         }
         self.macro_calls += 1;
         if self.macro_calls > MAX_MACRO_CALLS {
             return Err(format!(
-                "{ctx}: total macro calls exceed limit ({MAX_MACRO_CALLS})"
+                "{ctx}: total macro calls exceed limit ({MAX_MACRO_CALLS}). \
+                 Reuse one _proto mesh with at=[...] or inst() instead of calling a macro per copy"
             ));
         }
         if pos.len() > mdef.params.len() {
@@ -3715,7 +3720,8 @@ impl<'a> Parser<'a> {
                             && combined.faces.len() > self.scene.max_faces_per_part
                         {
                             return Err(format!(
-                                "{ctx}: at=[...] exceeded face limit ({} > {})",
+                                "{ctx}: at=[...] exceeded face limit ({} > {}). \
+                                 Lower segs=, split into separate parts, or use inst(proto, at=[...])",
                                 combined.faces.len(),
                                 self.scene.max_faces_per_part
                             ));
@@ -4647,7 +4653,8 @@ impl<'a> Parser<'a> {
                         corners.saturating_mul(4usize.saturating_pow((eff_lv - 1) as u32));
                     if est_faces > self.scene.max_faces_per_part {
                         return Err(format!(
-                            "{ctx}: subsurf({lv}) would produce ~{est_faces} faces, exceeding max_faces_per_part ({})",
+                            "{ctx}: subsurf({lv}) would produce ~{est_faces} faces, exceeding max_faces_per_part ({}). \
+                             Lower levels (e.g. subsurf(1)) or reduce input segs before subsurf",
                             self.scene.max_faces_per_part
                         ));
                     }

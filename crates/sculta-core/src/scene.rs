@@ -1948,7 +1948,7 @@ impl Scene {
         }
         if self.max_faces_per_part > 0 && mesh.faces.len() > self.max_faces_per_part {
             return Err(SceneError::OpFailed(format!(
-                "part '{name}' has {} faces, exceeding safety budget ({})",
+                "part '{name}' has {} faces, exceeding safety budget ({}). Lower segs/subsurf levels, decimate(), or split into separate parts / inst()",
                 mesh.faces.len(),
                 self.max_faces_per_part
             )));
@@ -2233,7 +2233,7 @@ impl Scene {
         }
         if self.max_faces_per_part > 0 && proto.faces.len() > self.max_faces_per_part {
             return Err(SceneError::OpFailed(format!(
-                "instance prototype '{name}' has {} faces, exceeding safety budget ({})",
+                "instance prototype '{name}' has {} faces, exceeding safety budget ({}). Lower prototype segs/subsurf levels or decimate() before inst()",
                 proto.faces.len(),
                 self.max_faces_per_part
             )));

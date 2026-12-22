@@ -471,8 +471,23 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"print_profiles","arguments":{"tech":"sla"}}}"#,
     );
     assert_eq!(prof["result"]["isError"], false);
-    let prof_json: Value = serde_json::from_str(prof["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let prof_raw = prof["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!prof_raw.contains('\n'), "print_profiles MCP response must be compact JSON");
+    let prof_json: Value = serde_json::from_str(prof_raw).unwrap();
     assert_eq!(prof_json["printers"].as_array().unwrap().len(), 3);
+    // Summary default omits verbose notes/exclusion_zones; printer lookup returns the full profile.
+    assert!(prof_json["printers"][0].get("exclusion_zones").is_none());
+    let single_prof = send_and_read(
+        &mut stdin,
+        &mut reader,
+        r#"{"jsonrpc":"2.0","id":801,"method":"tools/call","params":{"name":"print_profiles","arguments":{"printer":"bambu_x1c"}}}"#,
+    );
+    assert_eq!(single_prof["result"]["isError"], false);
+    let sp_json: Value =
+        serde_json::from_str(single_prof["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(sp_json["printer"]["id"], "bambu_x1c");
+    assert!(sp_json["printer"].get("exclusion_zones").is_some());
 
     // 7. print_check (inline script + failing file with heatmap_out)
     let inline_chk = send_and_read(

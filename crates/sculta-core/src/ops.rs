@@ -3507,7 +3507,9 @@ pub fn array_linear_bounded(
     const MAX_TOTAL: usize = 256;
     const MAX_CSG_UNIONS: usize = 64;
     if count > MAX_TOTAL {
-        return Err(format!("array count {count} exceeds limit ({MAX_TOTAL})"));
+        return Err(format!(
+            "array count {count} exceeds limit ({MAX_TOTAL}). Split into batches of {MAX_TOTAL} or use inst(proto, at=[...])"
+        ));
     }
     let mut acc = mesh.clone();
     let mut inst_bbs: Vec<crate::math::Aabb> = Vec::with_capacity(count);
@@ -3588,7 +3590,7 @@ pub fn array_radial_ex_bounded(
     const MAX_CSG_UNIONS: usize = 64;
     if count > MAX_TOTAL {
         return Err(format!(
-            "radial array count {count} exceeds limit ({MAX_TOTAL})"
+            "radial array count {count} exceeds limit ({MAX_TOTAL}). Split into batches of {MAX_TOTAL} or use inst(proto, at=[...], rot=[...])"
         ));
     }
     let mut base = mesh.clone();

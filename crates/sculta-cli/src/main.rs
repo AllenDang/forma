@@ -10,6 +10,7 @@ use std::process;
 
 mod camera;
 mod convert_cmd;
+mod ledger;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -44,6 +45,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg)>".into(),
         "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
+        "ledger" => "[--json] [--schema-tokens N] [--skill-file FILE]... [--transcript FILE]... [--vision-tokens-per-image N] [session.jsonl|-]".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
@@ -55,7 +57,7 @@ fn print_help() {
     let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
     let usage = [
-        "eval", "lint", "render", "draw", "inspect", "convert", "spec", "version",
+        "eval", "lint", "render", "draw", "inspect", "convert", "ledger", "spec", "version",
     ]
     .iter()
     .filter_map(|cmd| command_usage(cmd))
@@ -182,7 +184,7 @@ fn main() {
                     "--topic" | "-t" => {
                         if option_value(&args, i).is_none() {
                             eprintln!(
-                                "ERR: --topic requires value (deform|curves|uv|remesh|scene)"
+                                "ERR: --topic requires value (deform|curves|uv|remesh|scene|stdlib|limits)"
                             );
                             process::exit(2);
                         }
@@ -231,6 +233,102 @@ fn main() {
         }
         "convert" => {
             convert_cmd::run(&args);
+            return;
+        }
+        "ledger" => {
+            let mut as_json = false;
+            let mut opts = ledger::LedgerOptions::default();
+            let mut in_file: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    "--schema-tokens" => {
+                        let Some(val) = option_value(&args, i) else {
+                            eprintln!("ERR: --schema-tokens requires a non-negative integer");
+                            process::exit(2);
+                        };
+                        opts.schema_tokens = val.parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("ERR: invalid --schema-tokens '{val}' (expected integer >= 0)");
+                            process::exit(2);
+                        });
+                        i += 2;
+                    }
+                    "--skill-file" => {
+                        let Some(val) = option_value(&args, i) else {
+                            eprintln!("ERR: --skill-file requires a file path");
+                            process::exit(2);
+                        };
+                        opts.skill_files.push(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--transcript" => {
+                        let Some(val) = option_value(&args, i) else {
+                            eprintln!("ERR: --transcript requires a host agent JSONL transcript path");
+                            process::exit(2);
+                        };
+                        opts.transcript_files.push(PathBuf::from(val));
+                        i += 2;
+                    }
+                    "--vision-tokens-per-image" => {
+                        let Some(val) = option_value(&args, i) else {
+                            eprintln!("ERR: --vision-tokens-per-image requires a non-negative integer");
+                            process::exit(2);
+                        };
+                        let n = val.parse::<usize>().unwrap_or_else(|_| {
+                            eprintln!("ERR: invalid --vision-tokens-per-image '{val}' (expected integer >= 0)");
+                            process::exit(2);
+                        });
+                        opts.vision_tokens_override = Some(n);
+                        i += 2;
+                    }
+                    arg if arg.starts_with('-') && arg != "-" => {
+                        eprintln!("ERR: unknown flag '{arg}' for `sculta ledger`. Run `sculta help ledger`.");
+                        process::exit(2);
+                    }
+                    arg => {
+                        set_input_file(&mut in_file, arg);
+                        i += 1;
+                    }
+                }
+            }
+            let raw = match in_file.as_deref() {
+                None | Some("-") => {
+                    let mut buf = String::new();
+                    if let Err(e) = io::stdin().read_to_string(&mut buf) {
+                        eprintln!("ERR: stdin read failed: {e}");
+                        process::exit(1);
+                    }
+                    buf
+                }
+                Some(path) => match std::fs::read_to_string(path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("ERR: cannot read '{path}': {e}");
+                        process::exit(1);
+                    }
+                },
+            };
+            match ledger::analyze_jsonl(&raw, &opts) {
+                Ok(report) => {
+                    if as_json {
+                        write_stdout_line(&report.to_json_value().to_string());
+                    } else {
+                        write_stdout_line(&report.format_text());
+                    }
+                }
+                Err(e) => {
+                    if as_json {
+                        write_stdout_line(&serde_json::json!({ "ok": false, "error": e }).to_string());
+                    } else {
+                        eprintln!("ERR: {e}");
+                    }
+                    process::exit(1);
+                }
+            }
             return;
         }
         "inspect" => {

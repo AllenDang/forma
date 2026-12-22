@@ -22,20 +22,21 @@ function buildToolsSchema(specPipe) {
   return [
     {
       name: "eval",
-      description: `Run Sculta-Pipe (strict=true default auto-rolls back; auto-lints; out[] exports + inline PNG).\n${specPipe}`,
+      description: `Run Sculta-Pipe (strict=true auto-rolls back; auto-lints; out[] exports; inline=false skips PNG embed).\n${specPipe}`,
       inputSchema: {
         type: "object",
         properties: {
           code: { type: "string" },
-          strict: { type: "boolean" },
+          inline: { type: "boolean" },
           out: {
             type: "array",
             items: { type: "string" },
-            description: "Export/render paths (.png returns inline).",
+            description: "Export/render paths.",
           },
           part: { type: "string" },
           scene: { type: "boolean", description: "All parts." },
           size: { type: "integer" },
+          strict: { type: "boolean" },
           view: {
             type: "string",
             enum: ["quad", "front", "back", "right", "left", "top", "iso"],
@@ -54,19 +55,19 @@ function buildToolsSchema(specPipe) {
       inputSchema: {
         type: "object",
         properties: {
+          lint: { type: "boolean" },
+          part: { type: "string" },
           topic: {
             type: "string",
-            enum: ["deform", "curves", "uv", "normals", "remesh", "scene", "stdlib"],
+            enum: ["deform", "curves", "uv", "normals", "remesh", "scene", "stdlib", "limits"],
             description: "Spec topic.",
           },
-          part: { type: "string" },
-          lint: { type: "boolean" },
         },
       },
     },
     {
       name: "tx",
-      description: "CoW snapshot (eval strict=true already auto-rolls back errors).",
+      description: "CoW snapshot (eval strict=true auto-rolls back errors).",
       inputSchema: {
         type: "object",
         properties: {
@@ -78,13 +79,14 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "export",
-      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline).",
+      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (inline=false skips PNG embed).",
       inputSchema: {
         type: "object",
         properties: {
+          inline: { type: "boolean" },
+          part: { type: "string" },
           path: { type: "string" },
           paths: { type: "array", items: { type: "string" } },
-          part: { type: "string" },
           scene: { type: "boolean", description: "All parts." },
           size: { type: "integer", description: "PNG px." },
           view: { type: "string", description: "quad|front|back|right|left|top|iso" },
@@ -422,6 +424,7 @@ const renderModes = new Map([
 function exportOptions(args, paths) {
   const part = optStr(args, "part") ?? "";
   const isScene = optArg(args, "scene", "boolean") ?? false;
+  const inline = optArg(args, "inline", "boolean") ?? true;
   if (paths.length && part && isScene) throw new Error("Choose 'part' or 'scene=true' for export, not both");
   const size = optArg(args, "size", "size") ?? 512;
   const view = optArg(args, "view", "string")?.trim() ?? "quad";
@@ -438,7 +441,7 @@ function exportOptions(args, paths) {
       throw new Error("'view' must name a preview angle: quad, front, back, right, left, top, or iso");
     }
   }
-  return { part, isScene, size, view, mode };
+  return { part, isScene, size, view, mode, inline };
 }
 
 /**
@@ -462,7 +465,7 @@ async function handleToolCall(engine, session, name, args) {
       }
       const outPaths = collectEvalOutPaths(args);
       for (const p of outPaths) assertInsideRoots(p, "output path");
-      const { part, isScene, size, view, mode } = exportOptions(args, outPaths);
+      const { part, isScene, size, view, mode, inline } = exportOptions(args, outPaths);
       const strict = optArg(args, "strict", "boolean") ?? true;
       await preloadLocalAssets(session, args.code);
       const obs = session.eval(args.code, { strict });
@@ -479,7 +482,7 @@ async function handleToolCall(engine, session, name, args) {
         try {
           const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view, mode });
           lines.push(msg);
-          if (pngBytes) pngs.push(pngBytes);
+          if (inline && pngBytes) pngs.push(pngBytes);
         } catch (exportErr) {
           const detail = exportErr instanceof Error ? exportErr.message : String(exportErr);
           const rev = session.syncStatus().rev;
@@ -520,14 +523,14 @@ async function handleToolCall(engine, session, name, args) {
     if (name === "export") {
       const paths = collectExportPaths(args);
       for (const p of paths) assertInsideRoots(p, "output path");
-      const { part, isScene, size, view, mode } = exportOptions(args, paths);
+      const { part, isScene, size, view, mode, inline } = exportOptions(args, paths);
       const lines = [];
       const pngs = [];
       for (const p of paths) {
         try {
           const [msg, pngBytes] = await exportSinglePath(session, p, { part, isScene, size, view, mode });
           lines.push(msg);
-          if (pngBytes) pngs.push(pngBytes);
+          if (inline && pngBytes) pngs.push(pngBytes);
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           lines.push(`ERR: export '${p}' failed: ${detail}`);
@@ -546,7 +549,7 @@ async function handleToolCall(engine, session, name, args) {
   }
 }
 
-async function appendJournal(logPath, recSeq, tool, args, session, isError, text, pngs, ms) {
+async function appendJournal(logPath, recSeq, tool, args, session, isError, text, pngs, ms, isRetry = false) {
   try {
     const parent = dirname(logPath);
     if (parent && parent !== ".") {
@@ -558,6 +561,20 @@ async function appendJournal(logPath, recSeq, tool, args, session, isError, text
     } catch {
       // Ignore if session trapped
     }
+    const argsBytes = Buffer.byteLength(JSON.stringify(args ?? {}), "utf-8");
+    const codeBytes = typeof args?.code === "string" ? Buffer.byteLength(args.code, "utf-8") : 0;
+    const textStr = String(text || "");
+    const respTextBytes = Buffer.byteLength(textStr, "utf-8");
+    let imageBytes = 0;
+    const imageDims = [];
+    if (!isError && Array.isArray(pngs)) {
+      for (const pngBytes of pngs) {
+        if (pngBytes instanceof Uint8Array && pngBytes.length > 0) {
+          imageBytes += pngBytes.length;
+          imageDims.push(pngDimensions(pngBytes, 512));
+        }
+      }
+    }
     const entry = {
       rec: `r${recSeq}`,
       tool,
@@ -568,8 +585,16 @@ async function appendJournal(logPath, recSeq, tool, args, session, isError, text
       stale_export: sync.stale_export,
       images: isError ? 0 : pngs.length,
       args,
-      summary: String(text || "").split("\n")[0] || "",
+      summary: textStr.split("\n")[0] || "",
       text,
+      telemetry: {
+        args_bytes: argsBytes,
+        code_bytes: codeBytes,
+        resp_text_bytes: respTextBytes,
+        image_bytes: imageBytes,
+        image_dims: imageDims,
+        is_retry: Boolean(isRetry),
+      },
     };
     await appendFile(logPath, JSON.stringify(entry) + "\n", "utf-8");
     return null;
@@ -596,6 +621,7 @@ async function runServer() {
   let session = engine.createSession();
   let recSeq = 0;
   let journalWarningShown = false;
+  let prevCallFailed = false;
 
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
@@ -647,6 +673,8 @@ async function runServer() {
         engine = await loadSculta(undefined, { fresh: true });
         session = engine.createSession();
       }
+      const isRetry = prevCallFailed && !isError;
+      prevCallFailed = Boolean(isError);
       if (logPath) {
         const error = await appendJournal(
           logPath,
@@ -657,7 +685,8 @@ async function runServer() {
           isError,
           text,
           pngs,
-          performance.now() - t0
+          performance.now() - t0,
+          isRetry
         );
         if (error && !journalWarningShown) {
           journalWarningShown = true;

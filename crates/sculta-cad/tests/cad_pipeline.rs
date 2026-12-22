@@ -553,6 +553,13 @@ fn mcp_root_limits_reads_writes_and_load() {
         "params": { "name": "cad_params", "arguments": { "input": script, "out": p(&outside, "h.glb") } } });
     let resp = mcp::handle_request(&req).unwrap();
     assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+    assert!(
+        !resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains('\n'),
+        "sculta-cad MCP response must be compact single-line JSON"
+    );
     assert!(outside.join("h.glb").is_file());
 
     // A mistyped flag must fail instead of starting an unrestricted server.
