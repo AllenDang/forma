@@ -943,12 +943,23 @@ fn bevel_edges_unchecked(
     ) {
         let do_top = matches!(sel, EdgeSelector::TopRim | EdgeSelector::OuterRim);
         let do_bot = matches!(sel, EdgeSelector::BottomRim | EdgeSelector::OuterRim);
-        if let Some((mut beveled, clamped_w)) =
+        if let Some((mut beveled, clamped_w, skipped_holes)) =
             try_bevel_z_rims(mesh, width, segments, do_top, do_bot, op_id)
         {
             if let Some(w_used) = clamped_w {
                 warnings.push(format!(
                     "bevel: width={width} clamped to {w_used:.4} to fit edge geometry"
+                ));
+            }
+            if skipped_holes > 0 {
+                let plural = if skipped_holes == 1 { "rim" } else { "rims" };
+                let (sel_name, hint) = match sel {
+                    EdgeSelector::TopRim => ("top_rim", "between(top, sides)"),
+                    EdgeSelector::BottomRim => ("bottom_rim", "between(bottom, sides)"),
+                    _ => ("outer_rim", "between(top, sides) and between(bottom, sides)"),
+                };
+                warnings.push(format!(
+                    "bevel: {sel_name} skipped {skipped_holes} hole {plural}; use {hint} to bevel hole rims too"
                 ));
             }
             // Intersect with the original as the left operand to retain its faces
@@ -1920,7 +1931,7 @@ fn try_bevel_z_rims(
     do_top: bool,
     do_bot: bool,
     op_id: u32,
-) -> Option<(PolyMesh, Option<f64>)> {
+) -> Option<(PolyMesh, Option<f64>, usize)> {
     let bb = mesh.aabb();
     let z0 = bb.min.z;
     let z1 = bb.max.z;
@@ -2136,7 +2147,7 @@ fn try_bevel_z_rims(
     }
     tag_matching_curved_surfaces(&mut m, &rim_cands);
     tag_untagged_planar_faces(&mut m);
-    Some((m, clamped_w))
+    Some((m, clamped_w, 0))
 }
 
 /// Minimum 2D Euclidean distance between two closed polygons `a` and `b`.
@@ -2174,7 +2185,7 @@ fn try_bevel_z_rims_footprint(
     do_top: bool,
     do_bot: bool,
     op_id: u32,
-) -> Option<(PolyMesh, Option<f64>)> {
+) -> Option<(PolyMesh, Option<f64>, usize)> {
     let ZPrismFootprint {
         z0,
         z1,
@@ -2355,7 +2366,7 @@ fn try_bevel_z_rims_footprint(
     if !inv.is_valid_solid() {
         return None;
     }
-    Some((m, clamped_w))
+    Some((m, clamped_w, holes.len()))
 }
 
 /// Sector-based general polyhedral chamfer for arbitrary selected edges.

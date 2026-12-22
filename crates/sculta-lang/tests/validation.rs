@@ -1381,3 +1381,34 @@ a = sphere(12, segs=48) | add(cone(5, 0, 10) | rot(0, 90, 0) | move(13, 0, 0)) |
     assert!(conc > 0, "seam crease loop should remain sharp");
     assert!(obs_creased.warnings.is_empty());
 }
+
+#[test]
+fn issue_838_839_pipe_bevel_all_and_top_rim_hole_warning() {
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    let obs = eval_script(
+        &mut s,
+        Dialect::Pipe,
+        r#"
+plate = extrude2d([(0,0),(4,0),(4,3),(0,3)], 0, 0.6, holes=[[(1,1),(1,2),(3,2),(3,1)]])
+a = plate | bevel(all, 0.02)
+b = plate | bevel(sharp, 0.02)
+c = plate | bevel(top_rim, 0.02)
+d = plate | bevel(between(top, sides), 0.02)
+"#,
+    )
+    .expect("eval holed plate bevels");
+    let va = obs.parts["a"].volume;
+    let vb = obs.parts["b"].volume;
+    assert!((va - vb).abs() < 1e-6, "bevel(all) vol={va} must match bevel(sharp) vol={vb}");
+    assert!(
+        obs.warnings
+            .iter()
+            .any(|w| w.contains("top_rim skipped 1 hole rim") && w.contains("between(top, sides)")),
+        "expected skipped-hole warning, got: {:?}",
+        obs.warnings
+    );
+    let vc = obs.parts["c"].volume;
+    let vd = obs.parts["d"].volume;
+    assert!(vd < vc, "between(top, sides) bevels both outer and hole rims");
+}

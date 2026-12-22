@@ -50,9 +50,39 @@ fn exact_position_key(v: Vec3) -> (u64, u64, u64) {
     (bits(v.x), bits(v.y), bits(v.z))
 }
 
+/// Iterate Wavefront OBJ physical lines separated by `\r\n`, `\n`, or standalone `\r` (#845).
+pub(crate) fn obj_lines(text: &str) -> impl Iterator<Item = &str> {
+    struct ObjLines<'a>(&'a str);
+    impl<'a> Iterator for ObjLines<'a> {
+        type Item = &'a str;
+        fn next(&mut self) -> Option<&'a str> {
+            if self.0.is_empty() {
+                return None;
+            }
+            let bytes = self.0.as_bytes();
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\n' || b == b'\r' {
+                    let line = &self.0[..i];
+                    let skip = if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                    self.0 = &self.0[i + skip..];
+                    return Some(line);
+                }
+            }
+            let line = self.0;
+            self.0 = "";
+            Some(line)
+        }
+    }
+    ObjLines(text)
+}
+
 /// Detect an explicit `# up: Y` or `# up: Z` comment directive in Wavefront OBJ text.
 pub(crate) fn detect_obj_yup_header(text: &str) -> Option<bool> {
-    for line in text.lines().take(32) {
+    for line in obj_lines(text).take(32) {
         let trimmed = line.trim();
         let Some(comment) = trimmed.strip_prefix('#') else {
             if !trimmed.is_empty() {
@@ -95,7 +125,7 @@ pub fn read_obj_bytes_with_opts(bytes: &[u8], yup: Option<bool>) -> Result<PolyM
     let imported_tag = [crate::mesh::Tag::from("imported")];
 
     let mut face_count = 0;
-    let mut lines = text.lines();
+    let mut lines = obj_lines(text);
     let mut continued = String::new();
     while let Some(line) = lines.next() {
         // OBJ records can span physical lines. Only copy records that actually wrap.
