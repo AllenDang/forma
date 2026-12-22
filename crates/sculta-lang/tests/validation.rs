@@ -180,8 +180,8 @@ fn pipe_deform_refines_only_faces_that_cross_the_axis() {
 #[test]
 fn pipe_rejects_a_second_expression_on_the_same_line() {
     for (src, tok) in [
-        ("x = 5 [2]", "'['"),
-        ("def p(a) = (a, 0, 1)\nz = p(30)[2]", "'['"),
+        ("x = 5 (2)", "'('"),
+        ("x = 5 2", "number"),
         ("a = box(1,1,1) box(2,2,2)", "identifier 'box'"),
         ("box(1,1,1) sphere(1)", "identifier 'sphere'"),
     ] {
@@ -192,8 +192,19 @@ fn pipe_rejects_a_second_expression_on_the_same_line() {
         );
         assert!(e.lines().count() == 1, "one-line message expected: {e}");
     }
-    let e = pipe_err("a = box(1,1,1)\nz = (1, 2, 3)[2]");
-    assert!(e.starts_with("line 2:"), "{e}");
+    // Indexing non-lists (numbers, meshes) still fails cleanly with the line number.
+    let e_num = pipe_err("x = 5 [2]");
+    assert!(e_num.starts_with("line 1:") && e_num.contains("cannot index"), "{e_num}");
+    // Indexing tuples/lists (including macro returns) succeeds (#782).
+    let mut s_idx = Scene::new();
+    eval_script(
+        &mut s_idx,
+        Dialect::Pipe,
+        "def p(a) = (a, 0, 1)\nz = p(30)[2]\nw = (1, 2, 3)[2]",
+    )
+    .expect("tuple/list indexing");
+    assert_eq!(s_idx.scalars().get("z").copied(), Some(1.0));
+    assert_eq!(s_idx.scalars().get("w").copied(), Some(3.0));
 
     // A newline or ';' still separates statements, and a rejected line rolls back.
     let mut s = Scene::new();

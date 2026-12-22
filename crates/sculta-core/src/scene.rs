@@ -222,6 +222,8 @@ pub struct Scene {
     /// Additional allowed root directories for filesystem imports (e.g. repeatable MCP `--root`).
     /// Boxed to keep `Scene` compact in enums (`LoadedGeometry` / `LoadedCadInput`).
     fs_import_roots: Option<Box<[std::path::PathBuf]>>,
+    /// Base directory of the currently evaluated script file (for relative `include(...)` resolution).
+    script_dir: Option<std::path::PathBuf>,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
     pub assets: BTreeMap<String, Vec<u8>>,
@@ -270,6 +272,7 @@ impl Scene {
             allow_fs_import: true,
             fs_import_root: None,
             fs_import_roots: None,
+            script_dir: None,
             max_faces_per_part: 200_000,
             max_statements: 4_096,
             assets: BTreeMap::new(),
@@ -462,6 +465,85 @@ impl Scene {
             }
         }
         Ok(mesh)
+    }
+
+    /// Set the base directory used to resolve relative `include(...)` paths.
+    pub fn set_script_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.script_dir = dir;
+    }
+
+    /// Return the base directory used to resolve relative `include(...)` paths, if any.
+    pub fn script_dir(&self) -> Option<&Path> {
+        self.script_dir.as_deref()
+    }
+
+    /// Load a `.sculta` include file's UTF-8 source from in-memory `assets` or (when
+    /// `allow_fs_import` is enabled) from disk, enforcing `fs_import_root`/`fs_import_roots`
+    /// confinement and a 2 MiB size cap. Returns `(source_text, canonical_key, next_base_dir)`.
+    pub fn load_include_text(
+        &self,
+        path_or_key: &str,
+        base_dir: Option<&Path>,
+    ) -> Result<(String, String, Option<std::path::PathBuf>), String> {
+        const MAX_INCLUDE_BYTES: u64 = 2 * 1024 * 1024;
+        if let Some(bytes) = self.assets.get(path_or_key) {
+            if bytes.len() as u64 > MAX_INCLUDE_BYTES {
+                return Err(format!(
+                    "include '{path_or_key}' exceeds maximum size ({MAX_INCLUDE_BYTES} bytes)"
+                ));
+            }
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| format!("include '{path_or_key}' is not valid UTF-8: {e}"))?;
+            let next_dir = Path::new(path_or_key)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            return Ok((text.to_string(), format!("asset:{path_or_key}"), next_dir));
+        }
+        if let Some(dir) = base_dir.or(self.script_dir.as_deref()) {
+            let joined_key = dir.join(path_or_key);
+            if let Some(key_str) = joined_key.to_str() {
+                if let Some(bytes) = self.assets.get(key_str) {
+                    if bytes.len() as u64 > MAX_INCLUDE_BYTES {
+                        return Err(format!(
+                            "include '{path_or_key}' exceeds maximum size ({MAX_INCLUDE_BYTES} bytes)"
+                        ));
+                    }
+                    let text = std::str::from_utf8(bytes)
+                        .map_err(|e| format!("include '{path_or_key}' is not valid UTF-8: {e}"))?;
+                    let next_dir = joined_key
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf);
+                    return Ok((text.to_string(), format!("asset:{key_str}"), next_dir));
+                }
+            }
+        }
+        let raw_path = Path::new(path_or_key);
+        let candidate = if raw_path.is_relative() {
+            if let Some(dir) = base_dir.or(self.script_dir.as_deref()) {
+                dir.join(raw_path)
+            } else {
+                raw_path.to_path_buf()
+            }
+        } else {
+            raw_path.to_path_buf()
+        };
+        let cand_str = candidate.to_string_lossy();
+        let resolved = self.resolve_import_path(&cand_str)?;
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|e| format!("cannot read include '{path_or_key}': {e}"))?;
+        if meta.len() > MAX_INCLUDE_BYTES {
+            return Err(format!(
+                "include '{path_or_key}' exceeds maximum size ({MAX_INCLUDE_BYTES} bytes)"
+            ));
+        }
+        let text = std::fs::read_to_string(&resolved)
+            .map_err(|e| format!("cannot read include '{path_or_key}': {e}"))?;
+        let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let next_dir = canon.parent().map(Path::to_path_buf);
+        let key = canon.to_string_lossy().into_owned();
+        Ok((text, key, next_dir))
     }
 
     fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
@@ -1263,6 +1345,7 @@ impl Scene {
         out.allow_fs_import = self.allow_fs_import;
         out.fs_import_root = self.fs_import_root.clone();
         out.fs_import_roots = self.fs_import_roots.clone();
+        out.script_dir = self.script_dir.clone();
         out.max_statements = self.max_statements;
         out.assets = self.assets.clone();
         out.query_notes = self.query_notes.clone();

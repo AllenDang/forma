@@ -861,6 +861,11 @@ fn main() {
     scene.strict_manifold = strict;
     scene.allow_fs_import = allow_fs_import;
     scene.fs_import_root = fs_import_root;
+    if let Some(path) = in_file.as_deref().filter(|p| *p != "-") {
+        if let Some(dir) = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            scene.set_script_dir(Some(dir.to_path_buf()));
+        }
+    }
     // Script statements `pivot(...)` / `smooth(...)` override these command-line defaults.
     scene.export_settings = export_settings;
     if let Some(u) = unit {
