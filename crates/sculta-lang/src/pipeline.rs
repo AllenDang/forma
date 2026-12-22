@@ -1120,7 +1120,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "nurbs" | "bspline" => &[
             "points", "pts", "degree", "deg", "segs", "segments", "weights",
         ],
-        "clearance" => &["a", "b"],
+        "clearance" => &["a", "b", "analytic"],
         "swing_clear" => &[
             "moving", "part", "a", "obstacle", "other", "b", "origin", "pivot", "at", "axis",
             "deg", "angle", "max_deg", "steps", "tol",
@@ -2773,6 +2773,20 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err(format!("{ctx}: missing part b"));
                 };
+                let analytic = kw
+                    .get("analytic")
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
+                if analytic {
+                    let rep = sculta_core::spatial::clearance_analytic(&ma, &mb);
+                    self.scene.push_note(rep.summary(a_name, b_name));
+                    return Ok(Val::Num(if rep.intersecting {
+                        -1e-6
+                    } else {
+                        rep.min_distance
+                    }));
+                }
                 let rep = sculta_core::spatial::clearance(&ma, &mb);
                 self.scene.push_note(rep.summary(a_name, b_name));
                 return Ok(Val::Num(if rep.intersecting { -1e-6 } else { rep.min_distance }));

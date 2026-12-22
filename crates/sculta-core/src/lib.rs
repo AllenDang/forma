@@ -58,7 +58,7 @@ pub use invariants::{
 pub use mesh::{
     DecalAnchor, Face, LineageId, Material, Pivot, PolyMesh, Tag, TangentMode, Texture,
 };
-pub use render::{PreviewOptions, RenderMode};
+pub use render::{BlueprintOptions, FitCalloutSpec, PreviewOptions, RenderMode};
 pub use repair::{repair_mesh, RepairOptions, RepairReport};
 pub use scene::{Observation, Scene, SceneError};
 pub use sdf_blend::{smooth_boolean, SmoothBoolOp};
@@ -68,7 +68,8 @@ pub use sketch2d::{
     rect_2d, regpoly_2d, slot_2d, BoolOp2d, JoinStyle2d, Pt2,
 };
 pub use spatial::{
-    is_assembly_connected, slide_clearance, swing_clearance, ClearanceReport, ContactKind,
-    PartContact, SectionReport, SweepClearanceReport,
+    is_assembly_connected, slide_clearance, swing_clearance, AnalyticClearanceReport,
+    ClearanceReport, ClearanceSource, ContactKind, PartContact, SectionReport,
+    SweepClearanceReport,
 };
 pub use units::Unit;

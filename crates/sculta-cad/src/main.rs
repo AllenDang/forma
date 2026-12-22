@@ -356,8 +356,13 @@ fn cmd_cnc_check(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
         );
     } else {
         for report in &reports {
+            let undercut_str = if report.undercut_area_mm2 > 1e-4 {
+                format!("  undercut_area={:.2} mm²", report.undercut_area_mm2)
+            } else {
+                String::new()
+            };
             println!(
-                "CNC DFM [{} | {} / {:?}]  overall={:?}  setups={}  size=[{:.1} x {:.1} x {:.1} mm]",
+                "CNC DFM [{} | {} / {:?}]  overall={:?}  setups={}{undercut_str}  size=[{:.1} x {:.1} x {:.1} mm]",
                 report.part_name,
                 report.machine.label(),
                 report.material,
@@ -367,6 +372,16 @@ fn cmd_cnc_check(args: &[String]) -> std::result::Result<ExitCode, CliErr> {
                 report.size_mm[1],
                 report.size_mm[2]
             );
+            if let Some(acc) = &report.accessibility {
+                let dirs: Vec<&str> = acc.setup_directions.iter().map(|d| d.label()).collect();
+                println!(
+                    "  machined faces: {} (excluded {} stock-envelope; rule: {})  dirs=[{}]",
+                    acc.machined_faces,
+                    acc.stock_envelope_faces,
+                    acc.machined_face_rule,
+                    dirs.join(", ")
+                );
+            }
             for c in &report.checks {
                 let badge = match c.status {
                     CncCheckStatus::Pass => "PASS",

@@ -27,18 +27,20 @@ pub(crate) fn write_stdout_line(line: &str) -> bool {
 }
 
 const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
-const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale]";
+const PREVIEW_OPTIONS: &str =
+    "[--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale]";
+const DRAW_OPTIONS: &str = "[--callouts] [--fit SPEC]";
 
 fn command_usage(cmd: &str) -> Option<String> {
     let options = match cmd {
         "eval" | "lint" => format!(
-            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {DRAW_OPTIONS} {PREVIEW_OPTIONS} [file|-]"
         ),
         "render" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] {DRAW_OPTIONS} [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
         ),
         "draw" => format!(
-            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG [--render PNG] {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} (--out|-o|--draw) SVG {DRAW_OPTIONS} [--render PNG] {PREVIEW_OPTIONS} [file|-]"
         ),
         "inspect" => "[--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg)>".into(),
         "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
@@ -73,6 +75,8 @@ fn print_help() {
            --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
                                  and ortho_height or fov_y_degrees)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
+           --callouts            Opt-in Ø bore and bolt-circle callouts on SVG blueprints\n\
+           --fit SPEC            Attach designer-supplied fit designation (e.g. H7 or 20=H7; repeatable, implies --callouts)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry and reject perturbed Boolean results (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
@@ -459,6 +463,7 @@ fn main() {
     let mut out_paths: Vec<PathBuf> = Vec::new();
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
+    let mut blueprint_opts = sculta_core::BlueprintOptions::default();
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
     let mut render_mode = sculta_core::RenderMode::Shaded;
@@ -535,6 +540,23 @@ fn main() {
                     process::exit(2);
                 }
                 draw_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--callouts" => {
+                blueprint_opts.feature_callouts = true;
+                i += 1;
+            }
+            "--fit" => {
+                if option_value(&args, i).is_none() {
+                    eprintln!("ERR: --fit requires a fit designation (e.g. H7 or 20=H7)");
+                    process::exit(2);
+                }
+                let spec = sculta_core::FitCalloutSpec::parse(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                });
+                blueprint_opts.feature_callouts = true;
+                blueprint_opts.fit_callouts.push(spec);
                 i += 2;
             }
             "--camera" if is_render_cmd => {
@@ -835,9 +857,9 @@ fn main() {
             }
             if let Some(ref svg) = draw_path {
                 let res = if export_scene {
-                    scene.export_blueprint_svg_scene(svg)
+                    scene.export_blueprint_svg_scene_with_options(svg, &blueprint_opts)
                 } else {
-                    scene.export_blueprint_svg(svg, None)
+                    scene.export_blueprint_svg_with_options(svg, None, &blueprint_opts)
                 };
                 if let Err(e) = res {
                     fail_output(format!("draw failed: {e}"));

@@ -354,6 +354,162 @@ impl Bvh4 {
         });
     }
 
+    /// Traverse all leaf slices hit by an axis-aligned ray starting at `origin` along `+axis`
+    /// (`positive == true`) or `-axis` (`positive == false`), where `axis` is `0` (X), `1` (Y),
+    /// or `2` (Z), with transverse AABB padding `pad >= 0`.
+    ///
+    /// `visit_leaf` returns `true` to continue traversal or `false` to abort early (e.g. on first
+    /// occluding hit). Returns `false` iff `visit_leaf` aborted early.
+    #[inline]
+    pub fn traverse_axis_ray(
+        &self,
+        origin: Vec3,
+        axis: usize,
+        positive: bool,
+        pad: f64,
+        mut visit_leaf: impl FnMut(&[u32]) -> bool,
+    ) -> bool {
+        if self.nodes.is_empty() || pad.is_nan() {
+            return true;
+        }
+        let rb = &self.root_aabb;
+        let root_hit = match axis {
+            0 => {
+                origin.y >= rb.min.y - pad
+                    && origin.y <= rb.max.y + pad
+                    && origin.z >= rb.min.z - pad
+                    && origin.z <= rb.max.z + pad
+                    && if positive {
+                        rb.max.x >= origin.x - pad
+                    } else {
+                        rb.min.x <= origin.x + pad
+                    }
+            }
+            1 => {
+                origin.x >= rb.min.x - pad
+                    && origin.x <= rb.max.x + pad
+                    && origin.z >= rb.min.z - pad
+                    && origin.z <= rb.max.z + pad
+                    && if positive {
+                        rb.max.y >= origin.y - pad
+                    } else {
+                        rb.min.y <= origin.y + pad
+                    }
+            }
+            _ => {
+                origin.x >= rb.min.x - pad
+                    && origin.x <= rb.max.x + pad
+                    && origin.y >= rb.min.y - pad
+                    && origin.y <= rb.max.y + pad
+                    && if positive {
+                        rb.max.z >= origin.z - pad
+                    } else {
+                        rb.min.z <= origin.z + pad
+                    }
+            }
+        };
+        if !root_hit {
+            return true;
+        }
+
+        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+        if !self.f32_dist_safe
+            || !coords_fit_f32(origin)
+            || !pad.is_finite()
+            || pad.abs() > F32_DIST_SAFE_LIMIT
+        {
+            stack.push(0);
+            while let Some(ni) = stack.pop() {
+                let node = &self.nodes[ni as usize];
+                for lane in 0..4 {
+                    let c = node.child[lane];
+                    if c == EMPTY_CHILD {
+                        continue;
+                    }
+                    let cnt = node.count[lane];
+                    if cnt > 0 {
+                        let s = c as usize;
+                        if !visit_leaf(&self.indices[s..s + cnt as usize]) {
+                            return false;
+                        }
+                    } else {
+                        stack.push(c);
+                    }
+                }
+            }
+            return true;
+        }
+
+        let ox_lo = F32x4::splat(f64_to_f32_down(origin.x - pad));
+        let ox_hi = F32x4::splat(f64_to_f32_up(origin.x + pad));
+        let oy_lo = F32x4::splat(f64_to_f32_down(origin.y - pad));
+        let oy_hi = F32x4::splat(f64_to_f32_up(origin.y + pad));
+        let oz_lo = F32x4::splat(f64_to_f32_down(origin.z - pad));
+        let oz_hi = F32x4::splat(f64_to_f32_up(origin.z + pad));
+
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            let hit_mask = match (axis, positive) {
+                (0, true) => F32x4::load_slice(&node.max_x)
+                    .ge(ox_lo)
+                    .and(F32x4::load_slice(&node.max_y).ge(oy_lo))
+                    .and(oy_hi.ge(F32x4::load_slice(&node.min_y)))
+                    .and(F32x4::load_slice(&node.max_z).ge(oz_lo))
+                    .and(oz_hi.ge(F32x4::load_slice(&node.min_z))),
+                (0, false) => ox_hi
+                    .ge(F32x4::load_slice(&node.min_x))
+                    .and(F32x4::load_slice(&node.max_y).ge(oy_lo))
+                    .and(oy_hi.ge(F32x4::load_slice(&node.min_y)))
+                    .and(F32x4::load_slice(&node.max_z).ge(oz_lo))
+                    .and(oz_hi.ge(F32x4::load_slice(&node.min_z))),
+                (1, true) => F32x4::load_slice(&node.max_y)
+                    .ge(oy_lo)
+                    .and(F32x4::load_slice(&node.max_x).ge(ox_lo))
+                    .and(ox_hi.ge(F32x4::load_slice(&node.min_x)))
+                    .and(F32x4::load_slice(&node.max_z).ge(oz_lo))
+                    .and(oz_hi.ge(F32x4::load_slice(&node.min_z))),
+                (1, false) => oy_hi
+                    .ge(F32x4::load_slice(&node.min_y))
+                    .and(F32x4::load_slice(&node.max_x).ge(ox_lo))
+                    .and(ox_hi.ge(F32x4::load_slice(&node.min_x)))
+                    .and(F32x4::load_slice(&node.max_z).ge(oz_lo))
+                    .and(oz_hi.ge(F32x4::load_slice(&node.min_z))),
+                (_, true) => F32x4::load_slice(&node.max_z)
+                    .ge(oz_lo)
+                    .and(F32x4::load_slice(&node.max_x).ge(ox_lo))
+                    .and(ox_hi.ge(F32x4::load_slice(&node.min_x)))
+                    .and(F32x4::load_slice(&node.max_y).ge(oy_lo))
+                    .and(oy_hi.ge(F32x4::load_slice(&node.min_y))),
+                (_, false) => oz_hi
+                    .ge(F32x4::load_slice(&node.min_z))
+                    .and(F32x4::load_slice(&node.max_x).ge(ox_lo))
+                    .and(ox_hi.ge(F32x4::load_slice(&node.min_x)))
+                    .and(F32x4::load_slice(&node.max_y).ge(oy_lo))
+                    .and(oy_hi.ge(F32x4::load_slice(&node.min_y))),
+            };
+            let mut mask = hit_mask.bitmask();
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let c = node.child[lane];
+                if c == EMPTY_CHILD {
+                    continue;
+                }
+                let cnt = node.count[lane];
+                if cnt > 0 {
+                    let s = c as usize;
+                    if !visit_leaf(&self.indices[s..s + cnt as usize]) {
+                        return false;
+                    }
+                } else {
+                    stack.push(c);
+                }
+            }
+        }
+        true
+    }
+
     /// Traverse all leaf slices hit by a positive-octant ray (`inv_dir > 0` on all 3 axes) with
     /// pre-shifted origin bounds `p_lo = p + pad`, `p_hi = p - pad`.
     ///

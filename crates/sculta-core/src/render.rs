@@ -2576,6 +2576,378 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
+/// Designer-supplied fit designation attached to a bore callout in an SVG blueprint.
+///
+/// Fit designations are never invented automatically; they appear on a drawing only when
+/// explicitly supplied via [`BlueprintOptions::fit_callouts`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FitCalloutSpec {
+    /// Optional nominal bore diameter (in model units) to target; `None` targets the primary
+    /// (largest) standalone bore.
+    pub nominal_diameter: Option<f64>,
+    /// Fit or tolerance class string, e.g. `"H7"` or `"H7/g6"`.
+    pub designation: String,
+}
+
+impl FitCalloutSpec {
+    /// Parse `"H7"` (primary bore) or `"20=H7"` / `"Ø20=H7"` / `"20:H7"` (targeted nominal bore).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let s = spec.trim();
+        if s.is_empty() {
+            return Err("fit callout specification must not be empty".into());
+        }
+        let split = s.find('=').or_else(|| s.find(':'));
+        if let Some(idx) = split {
+            let dia_part = s[..idx]
+                .trim()
+                .trim_start_matches('Ø')
+                .trim_start_matches('ø')
+                .trim();
+            let desig = s[idx + 1..].trim();
+            if desig.is_empty() {
+                return Err(format!("missing fit designation in '{spec}'"));
+            }
+            let dia = dia_part
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| {
+                    format!("invalid nominal bore diameter '{dia_part}' in fit spec '{spec}'")
+                })?;
+            Ok(Self {
+                nominal_diameter: Some(dia),
+                designation: desig.to_string(),
+            })
+        } else {
+            Ok(Self {
+                nominal_diameter: None,
+                designation: s.to_string(),
+            })
+        }
+    }
+}
+
+/// Opt-in engineering blueprint annotation options.
+///
+/// [`BlueprintOptions::default`] leaves SVG output byte-for-byte identical to the baseline
+/// overall-dimension blueprint.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BlueprintOptions {
+    /// Emit `Ød` bore callouts and `"n × Ød on ØD bolt circle"` patterns on orthographic views
+    /// aligned with the bore axis.
+    pub feature_callouts: bool,
+    /// Designer-supplied ISO fit designations attached to matching bore callouts.
+    pub fit_callouts: Vec<FitCalloutSpec>,
+}
+
+impl BlueprintOptions {
+    #[inline]
+    pub fn wants_callouts(&self) -> bool {
+        self.feature_callouts || !self.fit_callouts.is_empty()
+    }
+}
+
+fn format_callout_number(val: f64) -> String {
+    let rounded = (val * 1000.0).round() / 1000.0;
+    let s = format!("{rounded:.3}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn escape_svg_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn circumcenter_2d(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> Option<(f64, f64, f64)> {
+    let (ax, ay) = p0;
+    let (bx, by) = p1;
+    let (cx, cy) = p2;
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-12 {
+        return None;
+    }
+    let a2 = ax * ax + ay * ay;
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let r = (ax - ux).hypot(ay - uy);
+    (ux.is_finite() && uy.is_finite() && r.is_finite() && r > 1e-6).then_some((ux, uy, r))
+}
+
+fn detect_bolt_circle(pts: &[(f64, f64)], bore_dia: f64) -> Option<(f64, f64, f64)> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let check_center = |cx: f64, cy: f64| -> Option<(f64, f64, f64)> {
+        let mut r_sum = 0.0;
+        for &(u, v) in pts {
+            r_sum += (u - cx).hypot(v - cy);
+        }
+        let r_mean = r_sum / (pts.len() as f64);
+        if r_mean <= 0.5 * bore_dia {
+            return None;
+        }
+        let tol = (0.02 * r_mean).max(1e-3);
+        let all_on_circle = pts
+            .iter()
+            .all(|&(u, v)| ((u - cx).hypot(v - cy) - r_mean).abs() <= tol);
+        all_on_circle.then_some((cx, cy, r_mean))
+    };
+
+    // First try the arithmetic centroid (exact for all symmetric bolt patterns).
+    let inv_n = 1.0 / (pts.len() as f64);
+    let mx = pts.iter().map(|p| p.0).sum::<f64>() * inv_n;
+    let my = pts.iter().map(|p| p.1).sum::<f64>() * inv_n;
+    if let Some(res) = check_center(mx, my) {
+        return Some(res);
+    }
+
+    // Fallback for partial-arc bolt circles (3+ holes spanning < 360 deg).
+    let (ux, uy, _) = circumcenter_2d(pts[0], pts[pts.len() / 2], pts[pts.len() - 1])?;
+    check_center(ux, uy)
+}
+
+fn match_fit_designation(
+    dia: f64,
+    is_primary_standalone: bool,
+    fits: &[FitCalloutSpec],
+) -> Option<&str> {
+    let tol = (0.01 * dia).max(0.05);
+    if let Some(spec) = fits.iter().find(|f| {
+        f.nominal_diameter
+            .is_some_and(|nom| (nom - dia).abs() <= tol)
+    }) {
+        return Some(spec.designation.as_str());
+    }
+    if is_primary_standalone {
+        if let Some(spec) = fits.iter().find(|f| f.nominal_diameter.is_none()) {
+            return Some(spec.designation.as_str());
+        }
+    }
+    None
+}
+
+struct BlueprintViewFrame<'a> {
+    cam: &'a OrthoCam,
+    vx: f64,
+    vy: f64,
+    vw: f64,
+    cx: f64,
+    cy: f64,
+    u_mid: f64,
+    v_mid: f64,
+    scale: f64,
+}
+
+fn emit_view_feature_callouts(
+    svg: &mut String,
+    bores: &[&crate::features::CylindricalFeature],
+    frame: &BlueprintViewFrame<'_>,
+    fits: &[FitCalloutSpec],
+) {
+    let BlueprintViewFrame {
+        cam,
+        vx,
+        vy,
+        vw,
+        cx,
+        cy,
+        u_mid,
+        v_mid,
+        scale,
+    } = *frame;
+    struct ProjBore {
+        u: f64,
+        v: f64,
+        radius: f64,
+        diameter: f64,
+    }
+    let mut aligned: Vec<ProjBore> = bores
+        .iter()
+        .filter(|b| Vec3::from_array(b.axis).dot(cam.fwd).abs() >= 0.996)
+        .map(|b| {
+            let c = Vec3::from_array(b.center);
+            ProjBore {
+                u: c.dot(cam.right),
+                v: c.dot(cam.up),
+                radius: b.radius,
+                diameter: b.diameter,
+            }
+        })
+        .collect();
+    if aligned.is_empty() {
+        return;
+    }
+    // Sort deterministically: largest diameter first, then (u, v).
+    aligned.sort_by(|a, b| {
+        b.diameter
+            .total_cmp(&a.diameter)
+            .then_with(|| a.u.total_cmp(&b.u))
+            .then_with(|| a.v.total_cmp(&b.v))
+    });
+
+    // Cluster aligned bores by matching diameter.
+    let mut dia_groups: Vec<Vec<usize>> = Vec::new();
+    for (i, b) in aligned.iter().enumerate() {
+        let tol = (0.01 * b.diameter).max(0.05);
+        if let Some(g) = dia_groups
+            .iter_mut()
+            .find(|g| (aligned[g[0]].diameter - b.diameter).abs() <= tol)
+        {
+            g.push(i);
+        } else {
+            dia_groups.push(vec![i]);
+        }
+    }
+
+    struct CalloutItem {
+        target_x: f64,
+        target_y: f64,
+        label: String,
+    }
+    let mut callouts: Vec<CalloutItem> = Vec::new();
+    let mut pcd_rings: Vec<(f64, f64, f64)> = Vec::new();
+    let mut bore_crosshairs: Vec<(f64, f64, f64)> = Vec::new();
+
+    // Determine primary standalone bore diameter (largest bore that is not part of a bolt circle).
+    let mut group_bolt_circles: Vec<Option<(f64, f64, f64)>> = Vec::with_capacity(dia_groups.len());
+    for g in &dia_groups {
+        let pts: Vec<(f64, f64)> = g.iter().map(|&idx| (aligned[idx].u, aligned[idx].v)).collect();
+        let mean_d = g.iter().map(|&idx| aligned[idx].diameter).sum::<f64>() / (g.len() as f64);
+        group_bolt_circles.push(detect_bolt_circle(&pts, mean_d));
+    }
+    let primary_standalone_group = dia_groups
+        .iter()
+        .enumerate()
+        .filter(|(gi, _)| group_bolt_circles[*gi].is_none())
+        .max_by(|(_, a), (_, b)| aligned[a[0]].diameter.total_cmp(&aligned[b[0]].diameter))
+        .map(|(gi, _)| gi);
+
+    let to_px = |u: f64, v: f64| -> (f64, f64) {
+        (cx + (u - u_mid) * scale, cy - (v - v_mid) * scale)
+    };
+
+    for (gi, g) in dia_groups.iter().enumerate() {
+        let mean_d = g.iter().map(|&idx| aligned[idx].diameter).sum::<f64>() / (g.len() as f64);
+        let d_str = format_callout_number(mean_d);
+        let is_primary = primary_standalone_group == Some(gi);
+        let fit_suffix = match_fit_designation(mean_d, is_primary, fits)
+            .map(|f| format!(" {}", escape_svg_text(f)))
+            .unwrap_or_default();
+
+        for &idx in g {
+            let b = &aligned[idx];
+            let (bx, by) = to_px(b.u, b.v);
+            bore_crosshairs.push((bx, by, (b.radius * scale).clamp(4.0, 14.0)));
+        }
+
+        if let Some((pcu, pcv, pcr)) = group_bolt_circles[gi] {
+            let (pcx, pcy) = to_px(pcu, pcv);
+            pcd_rings.push((pcx, pcy, pcr * scale));
+            // Pick the bolt hole closest to the upper-left corner of the view for a clean leader.
+            let rep_idx = *g
+                .iter()
+                .min_by(|&&ia, &&ib| {
+                    let (ax, ay) = to_px(aligned[ia].u, aligned[ia].v);
+                    let (bx, by) = to_px(aligned[ib].u, aligned[ib].v);
+                    (ax + ay).total_cmp(&(bx + by))
+                })
+                .expect("non-empty bore group");
+            let rep = &aligned[rep_idx];
+            let (rx, ry) = to_px(rep.u, rep.v);
+            let pcd_str = format_callout_number(2.0 * pcr);
+            let label = format!(
+                "{} × Ø{d_str}{fit_suffix} on Ø{pcd_str} bolt circle",
+                g.len()
+            );
+            callouts.push(CalloutItem {
+                target_x: rx,
+                target_y: ry,
+                label,
+            });
+        } else {
+            let rep = &aligned[g[0]];
+            let (bx, by) = to_px(rep.u, rep.v);
+            // Aim leader arrow at the 45-deg upper-right rim of the bore circle.
+            let r_px = rep.radius * scale;
+            let rim_x = bx + r_px * std::f64::consts::FRAC_1_SQRT_2;
+            let rim_y = by - r_px * std::f64::consts::FRAC_1_SQRT_2;
+            let label = if g.len() > 1 {
+                format!("{} × Ø{d_str}{fit_suffix}", g.len())
+            } else {
+                format!("Ø{d_str}{fit_suffix}")
+            };
+            callouts.push(CalloutItem {
+                target_x: rim_x,
+                target_y: rim_y,
+                label,
+            });
+        }
+    }
+
+    svg.push_str(
+        r##"<g class="feature-callouts" stroke="#0369a1" stroke-width="1.0" fill="#0369a1" font-family="ui-monospace, Menlo, monospace" font-size="11">
+"##,
+    );
+    // Dashed pitch circles
+    for (pcx, pcy, pcr_px) in pcd_rings {
+        svg.push_str(&format!(
+            r##"<circle cx="{pcx:.2}" cy="{pcy:.2}" r="{pcr_px:.2}" fill="none" stroke-dasharray="6,3,1.5,3" stroke-opacity="0.65"/>
+"##
+        ));
+    }
+    // Bore center crosshairs
+    for (bx, by, arm) in bore_crosshairs {
+        let half = (arm * 0.45).clamp(3.0, 8.0);
+        svg.push_str(&format!(
+            r##"<line x1="{:.2}" y1="{by:.2}" x2="{:.2}" y2="{by:.2}" stroke-opacity="0.45"/>
+<line x1="{bx:.2}" y1="{:.2}" x2="{bx:.2}" y2="{:.2}" stroke-opacity="0.45"/>
+"##,
+            bx - half,
+            bx + half,
+            by - half,
+            by + half
+        ));
+    }
+    // Leader lines stacked neatly along the top margin of the view box (below the view title)
+    for (ci, item) in callouts.iter().enumerate() {
+        let label_y = vy + 46.0 + (ci as f64) * 18.0;
+        let on_right = ci % 2 == 0;
+        let (elbow_x, text_x, anchor) = if on_right {
+            (vx + vw - 22.0, vx + vw - 18.0, "end")
+        } else {
+            (vx + 22.0, vx + 18.0, "start")
+        };
+        let shoulder_x = if on_right {
+            (item.target_x + 28.0).min(elbow_x - 16.0)
+        } else {
+            (item.target_x - 28.0).max(elbow_x + 16.0)
+        };
+        svg.push_str(&format!(
+            r##"<polyline points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}" fill="none" marker-start="url(#arr)"/>
+<text x="{text_x:.1}" y="{:.1}" text-anchor="{anchor}" stroke="none">{}</text>
+"##,
+            item.target_x,
+            item.target_y,
+            shoulder_x,
+            label_y,
+            elbow_x,
+            label_y,
+            label_y - 3.0,
+            item.label
+        ));
+    }
+    svg.push_str("</g>\n");
+}
+
 /// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String
 /// (using metres for dimension labels).
 pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<String, String> {
@@ -2589,6 +2961,17 @@ pub fn render_blueprint_svg_string_with_unit(
     title: &str,
     unit: crate::units::Unit,
 ) -> Result<String, String> {
+    render_blueprint_svg_string_with_options(mesh, title, unit, &BlueprintOptions::default())
+}
+
+/// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String,
+/// labeling dimensions and volume with `unit` and optionally emitting bore & bolt-circle callouts.
+pub fn render_blueprint_svg_string_with_options(
+    mesh: &PolyMesh,
+    title: &str,
+    unit: crate::units::Unit,
+    opts: &BlueprintOptions,
+) -> Result<String, String> {
     let unit_sym = unit.symbol();
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot draw blueprint of empty mesh".into());
@@ -2596,6 +2979,12 @@ pub fn render_blueprint_svg_string_with_unit(
     let inv = crate::invariants::MeshInvariants::compute(mesh);
     let bb = mesh.aabb();
     let sz = bb.size();
+    let extracted_bores = if opts.wants_callouts() {
+        let feats = crate::features::extract_features(mesh);
+        Some(feats)
+    } else {
+        None
+    };
 
     // Collect crisp feature edges in deterministic lexicographic order (dihedral > 22 deg or boundary)
     let face_normals: Vec<Vec3> = (0..mesh.faces.len()).map(|fi| mesh.face_normal(fi)).collect();
@@ -2730,6 +3119,25 @@ pub fn render_blueprint_svg_string_with_unit(
                     dx + 5.0, dx + 5.0, dx + 8.0, 0.5 * (min_y + max_y) + 4.0
                 ));
             }
+            if let Some(ref feats) = extracted_bores {
+                let bores: Vec<&crate::features::CylindricalFeature> = feats
+                    .cylinders
+                    .iter()
+                    .filter(|c| c.kind == "bore" && c.arc_deg >= 175.0)
+                    .collect();
+                let frame = BlueprintViewFrame {
+                    cam,
+                    vx: *vx,
+                    vy: *vy,
+                    vw: *vw,
+                    cx,
+                    cy,
+                    u_mid,
+                    v_mid,
+                    scale,
+                };
+                emit_view_feature_callouts(&mut svg, &bores, &frame, &opts.fit_callouts);
+            }
         }
     }
 
@@ -2769,7 +3177,19 @@ pub fn write_blueprint_svg_with_unit(
     path: &Path,
     unit: crate::units::Unit,
 ) -> Result<(), String> {
-    let svg = render_blueprint_svg_string_with_unit(mesh, title, unit)?;
+    write_blueprint_svg_with_options(mesh, title, path, unit, &BlueprintOptions::default())
+}
+
+/// Export a crisp vector 1200x900 orthographic + isometric SVG technical blueprint to disk,
+/// labeling dimensions and volume with `unit` and optional bore/bolt-circle callouts.
+pub fn write_blueprint_svg_with_options(
+    mesh: &PolyMesh,
+    title: &str,
+    path: &Path,
+    unit: crate::units::Unit,
+    opts: &BlueprintOptions,
+) -> Result<(), String> {
+    let svg = render_blueprint_svg_string_with_options(mesh, title, unit, opts)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut bw = BufWriter::new(f);
     bw.write_all(svg.as_bytes()).map_err(|e| e.to_string())?;
