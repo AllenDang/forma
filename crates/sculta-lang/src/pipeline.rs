@@ -313,6 +313,13 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
     Ok(out)
 }
 
+type CachedChecks = (
+    Option<sculta_core::boolean::OverlapCheck>,
+    Option<sculta_core::boolean::OverlapCheck>,
+);
+type PipeVal = (Val, Option<(bool, bool)>, CachedChecks);
+type CertifiedMesh = (PolyMesh, Option<(bool, bool)>, CachedChecks);
+
 #[derive(Debug, Clone)]
 pub(crate) enum Val {
     Num(f64),
@@ -1612,7 +1619,7 @@ impl<'a> Parser<'a> {
                 self.bump(); // '='
                 self.current_target = Some(name.clone());
                 let rhs_start = self.pos;
-                let (val, val_certs) = self.parse_pipe_certified()?;
+                let (val, val_certs, val_checks) = self.parse_pipe_certified()?;
                 let rhs_end = self.pos;
                 if rhs_end == rhs_start + 1 {
                     if let Tok::Ident(ref rhs_id) = self.toks[rhs_start].0 {
@@ -1628,7 +1635,12 @@ impl<'a> Parser<'a> {
                         if !name.starts_with('_') {
                             let ctx = format!("line {stmt_line}");
                             self.scene
-                                .set_part_certified(name.clone(), Arc::unwrap_or_clone(m), val_certs)
+                                .set_part_with_checks(
+                                    name.clone(),
+                                    Arc::unwrap_or_clone(m),
+                                    val_certs,
+                                    val_checks,
+                                )
                                 .map_err(|e| self.map_scene_err(&ctx, e))?;
                             if let Some((grp, pivot)) = self.pending_group.take() {
                                 self.scene
@@ -1685,13 +1697,18 @@ impl<'a> Parser<'a> {
             }
         }
         let expr_start = self.pos;
-        let (val, val_certs) = self.parse_pipe_certified()?;
+        let (val, val_certs, val_checks) = self.parse_pipe_certified()?;
         match val {
             // A single standalone mesh in an empty scene is the implicit result.
             Val::Mesh(m) if self.scene.last_part_name().is_none() => {
                 let ctx = format!("line {stmt_line}");
                 self.scene
-                    .set_part_certified("result", Arc::unwrap_or_clone(m), val_certs)
+                    .set_part_with_checks(
+                        "result",
+                        Arc::unwrap_or_clone(m),
+                        val_certs,
+                        val_checks,
+                    )
                     .map_err(|e| self.map_scene_err(&ctx, e))?;
                 crate::bare_expr::mark_provenance(
                     self.scene,
@@ -1864,10 +1881,10 @@ impl<'a> Parser<'a> {
         let assert_line = self.line();
         let ctx = format!("line {assert_line}: assert");
         self.bump(); // 'assert'
-        let (lhs, _) = self.parse_pipe_impl(false)?;
+        let (lhs, _, _) = self.parse_pipe_impl(false)?;
         let (ok, detail) = if is_cmp_tok(self.peek()) {
             let op = self.bump();
-            let (rhs, _) = self.parse_pipe_impl(false)?;
+            let (rhs, _, _) = self.parse_pipe_impl(false)?;
             eval_comparison(&op, &lhs, &rhs, &ctx)?
         } else {
             let b = lhs.as_bool(&ctx)?;
@@ -1897,7 +1914,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pipe(&mut self) -> Result<Val, String> {
-        let (mut val, certs) = self.parse_pipe_certified()?;
+        let (mut val, certs, _) = self.parse_pipe_certified()?;
         if let (Val::Mesh(ref mut m), Some((si, mf))) = (&mut val, certs) {
             if let Some(inner) = Arc::get_mut(m) {
                 inner.add_certificates(si, mf);
@@ -1907,11 +1924,11 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
-    fn parse_pipe_certified(&mut self) -> Result<(Val, Option<(bool, bool)>), String> {
+    fn parse_pipe_certified(&mut self) -> Result<PipeVal, String> {
         self.parse_pipe_impl(true)
     }
 
-    fn parse_pipe_impl(&mut self, allow_cmp: bool) -> Result<(Val, Option<(bool, bool)>), String> {
+    fn parse_pipe_impl(&mut self, allow_cmp: bool) -> Result<PipeVal, String> {
         self.enter()?;
         let res = (|| {
             let head_start = self.pos;
@@ -1928,6 +1945,12 @@ impl<'a> Parser<'a> {
             let mut used_bool_op = false;
             let mut used_refine_op = false;
             let mut pipe_certs: Option<(bool, bool)> = None;
+            let mut pipe_checks: CachedChecks =
+                if let (Some(id), Val::Mesh(m)) = (head_ident.as_deref(), &cur) {
+                    self.scene.part_checks_for_arc(id, m).unwrap_or((None, None))
+                } else {
+                    (None, None)
+                };
             let mut first_pipe = true;
             while matches!(self.peek(), Tok::Pipe) {
                 self.bump();
@@ -1957,6 +1980,7 @@ impl<'a> Parser<'a> {
                 if is_sketch_pipe_op(&op_name) {
                     first_pipe = false;
                     pipe_certs = None;
+                    pipe_checks = (None, None);
                     cur = self.apply_sketch_pipe_op(cur, &op_name, pos_args, kw_args, line)?;
                     continue;
                 }
@@ -1969,6 +1993,7 @@ impl<'a> Parser<'a> {
                 {
                     first_pipe = false;
                     pipe_certs = None;
+                    pipe_checks = (None, None);
                     cur = Val::Mesh(base);
                     continue;
                 }
@@ -1979,10 +2004,26 @@ impl<'a> Parser<'a> {
                 } else {
                     pipe_certs
                 };
+                let in_checks = if first_pipe {
+                    head_ident
+                        .as_deref()
+                        .and_then(|id| self.scene.part_checks_for_arc(id, &base))
+                        .unwrap_or((None, None))
+                } else {
+                    pipe_checks
+                };
                 first_pipe = false;
-                let (next_mesh, next_certs) =
-                    self.apply_pipe_op_certified(base, in_certs, &op_name, pos_args, kw_args, line)?;
+                let (next_mesh, next_certs, next_checks) = self.apply_pipe_op_certified(
+                    base,
+                    in_certs,
+                    in_checks,
+                    &op_name,
+                    pos_args,
+                    kw_args,
+                    line,
+                )?;
                 pipe_certs = next_certs;
+                pipe_checks = next_checks;
                 cur = Val::Mesh(Arc::new(next_mesh));
             }
             if let Some(id) = head_ident {
@@ -1997,12 +2038,12 @@ impl<'a> Parser<'a> {
             if allow_cmp && is_cmp_tok(self.peek()) {
                 let cmp_line = self.line();
                 let op = self.bump();
-                let (rhs, _) = self.parse_pipe_impl(false)?;
+                let (rhs, _, _) = self.parse_pipe_impl(false)?;
                 let (ok, _) =
                     eval_comparison(&op, &cur, &rhs, &format!("line {cmp_line}: comparison"))?;
-                return Ok((Val::Bool(ok), None));
+                return Ok((Val::Bool(ok), None, (None, None)));
             }
-            Ok((cur, pipe_certs))
+            Ok((cur, pipe_certs, pipe_checks))
         })();
         self.leave();
         res
@@ -4221,29 +4262,110 @@ impl<'a> Parser<'a> {
         kw: HashMap<String, Val>,
         line: usize,
     ) -> Result<PolyMesh, String> {
-        let (mut out, certs) = self.apply_pipe_op_certified(mesh, None, op_name, pos, kw, line)?;
+        let (mut out, certs, _) =
+            self.apply_pipe_op_certified(mesh, None, (None, None), op_name, pos, kw, line)?;
         if let Some((si, mf)) = certs {
             out.add_certificates(si, mf);
         }
         Ok(out)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries input mesh, certificates, cached verdicts, op name, args and line"
+    )]
     fn apply_pipe_op_certified(
         &mut self,
         mesh: Arc<PolyMesh>,
         known_certs: Option<(bool, bool)>,
+        known_checks: CachedChecks,
         op_name: &str,
         pos: Vec<Val>,
         kw: HashMap<String, Val>,
         line: usize,
-    ) -> Result<(PolyMesh, Option<(bool, bool)>), String> {
+    ) -> Result<CertifiedMesh, String> {
+        // Carry cached overlap/self-intersection verdicts (and manifold cert) across similarity
+        // transforms (`move`, `rot`, positive uniform `scale`) unless a huge translation could
+        // lose enough f64 mantissa bits to collapse a tiny gap (#830).
+        let can_preserve = (known_checks.0.is_some()
+            || known_checks.1.is_some()
+            || known_certs.is_some())
+            && matches!(op_name, "move" | "translate" | "rot" | "rotate" | "scale");
+        let preserved = if can_preserve {
+            let preserve_checks = match op_name {
+                "scale" => {
+                    let sx = pos.first().and_then(|v| v.as_num("").ok());
+                    let sy = pos.get(1).and_then(|v| v.as_num("").ok()).or(sx);
+                    let sz = pos.get(2).and_then(|v| v.as_num("").ok()).or(sy);
+                    matches!(
+                        (sx, sy, sz),
+                        (Some(x), Some(y), Some(z))
+                            if x.is_finite() && x > 0.0 && x == y && y == z
+                    )
+                }
+                "move" | "translate" => {
+                    let bb = mesh.aabb();
+                    let sz = bb.size();
+                    let ext = sz.x.max(sz.y).max(sz.z);
+                    let shift = if pos.len() == 1 {
+                        pos[0].as_vec3("").ok()
+                    } else {
+                        Some(Vec3::new(
+                            pos.first().and_then(|v| v.as_num("").ok()).unwrap_or(0.0),
+                            pos.get(1).and_then(|v| v.as_num("").ok()).unwrap_or(0.0),
+                            pos.get(2).and_then(|v| v.as_num("").ok()).unwrap_or(0.0),
+                        ))
+                    };
+                    if let Some(d) = shift {
+                        let max_abs = bb.min.x.abs().max(bb.max.x.abs())
+                            .max(bb.min.y.abs()).max(bb.max.y.abs())
+                            .max(bb.min.z.abs()).max(bb.max.z.abs());
+                        let d_max = d.x.abs().max(d.y.abs()).max(d.z.abs());
+                        ext > 0.0
+                            && ext.is_finite()
+                            && d_max.is_finite()
+                            && (max_abs + d_max) <= 1024.0 * ext
+                    } else {
+                        false
+                    }
+                }
+                "rot" | "rotate" => {
+                    let bb = mesh.aabb();
+                    let sz = bb.size();
+                    let ext = sz.x.max(sz.y).max(sz.z);
+                    let max_abs = bb.min.x.abs().max(bb.max.x.abs())
+                        .max(bb.min.y.abs()).max(bb.max.y.abs())
+                        .max(bb.min.z.abs()).max(bb.max.z.abs());
+                    ext > 0.0 && ext.is_finite() && max_abs <= 1024.0 * ext
+                }
+                _ => false,
+            };
+            if preserve_checks {
+                let mf = known_certs.is_some_and(|(_, m)| m);
+                let si = known_certs.is_some_and(|(s, _)| s)
+                    || known_checks.1 == Some(sculta_core::boolean::OverlapCheck::Clear);
+                let checks = (
+                    known_checks.0,
+                    known_checks.1.or_else(|| {
+                        si.then_some(sculta_core::boolean::OverlapCheck::Clear)
+                    }),
+                );
+                let certs = (si || mf).then_some((si, mf));
+                (certs, checks)
+            } else {
+                (None, (None, None))
+            }
+        } else {
+            (None, (None, None))
+        };
+
         let (res, events) = sculta_core::boolean::with_tool_nudge_report(|| {
             if is_boolean_op(op_name) {
                 self.apply_boolean_op_certified(mesh, known_certs, op_name, pos, kw, line)
-                    .map(|(m, certs)| (m, Some(certs)))
+                    .map(|(m, certs)| (m, Some(certs), (None, None)))
             } else {
                 self.apply_pipe_op_inner(Arc::unwrap_or_clone(mesh), op_name, pos, kw, line)
-                    .map(|m| (m, None))
+                    .map(|m| (m, preserved.0, preserved.1))
             }
         })
         .map_err(|err| attach_topic_usage_hint(op_name, err))?;

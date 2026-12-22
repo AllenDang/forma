@@ -1292,3 +1292,33 @@ fn issue_802_equal_radius_sphere_cut_on_cylinder_axis_passes_strict() {
         );
     }
 }
+
+#[test]
+fn issue_830_similarity_transforms_carry_cached_checks_and_guard_huge_moves() {
+    use sculta_core::boolean::OverlapCheck;
+
+    // 1. Non-strict: observe populates caches; move/rot/uniform-scale preserve cached verdicts.
+    let mut loose = Scene::new();
+    loose.strict_manifold = false;
+    eval_script(&mut loose, Dialect::Pipe, "p = box(1, 1, 1) | array(2, step=(3, 0, 0))").unwrap();
+    let _ = loose.observe(0.0, None);
+    eval_script(&mut loose, Dialect::Pipe, "p = p | move(1, 0, 0) | rot(0, 0, 45) | scale(2, 2, 2)").unwrap();
+    let arc = loose.get_part("p").unwrap();
+    let checks = loose.part_checks_for_arc("p", arc).unwrap();
+    assert_eq!(checks, (Some(OverlapCheck::Clear), Some(OverlapCheck::Clear)));
+
+    // 2. Huge translation precision-collapse regression (Ekko82's counterexample on #830):
+    //    `move(524288, 0, 0)` keeps the 1e-10 gap and passes; `move(1048576, 0, 0)` rounds the
+    //    gap to 0 and must still be caught as overlapping under strict mode!
+    let mut s_ok = Scene::new();
+    s_ok.strict_manifold = true;
+    eval_script(&mut s_ok, Dialect::Pipe, "p = box(1, 1, 1) | array(2, step=(1.0000000001, 0, 0))").unwrap();
+    eval_script(&mut s_ok, Dialect::Pipe, "p = p | move(524288, 0, 0)").expect("524288 preserves gap");
+
+    let mut s_fail = Scene::new();
+    s_fail.strict_manifold = true;
+    eval_script(&mut s_fail, Dialect::Pipe, "p = box(1, 1, 1) | array(2, step=(1.0000000001, 0, 0))").unwrap();
+    let err = eval_script(&mut s_fail, Dialect::Pipe, "p = p | move(1048576, 0, 0)")
+        .expect_err("1048576 collapses 1e-10 gap into overlap");
+    assert!(err.contains("overlap"), "{err}");
+}
