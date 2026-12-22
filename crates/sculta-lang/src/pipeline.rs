@@ -1171,13 +1171,13 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "torus" => &["R", "major", "r", "minor", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
         "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
-        "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
+        "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "scale_end", "taper", "scales", "cap", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "rot", "rotate", "at", "center", "z0"],
         "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
-        "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "up", "rot", "rotate", "at", "center", "z0"],
+        "sweep" => &["profile", "path", "closed", "scale_end", "taper", "scales", "cap", "twist", "twist_deg", "up", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" => &["path", "yup", "frames"],
@@ -3399,8 +3399,33 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(false);
-                sculta_core::primitives::make_tube(&pts, r, segs, closed, op_id)
+                let scale_end = kw
+                    .get("scale_end")
+                    .or_else(|| kw.get("taper"))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                let scales = parse_opt_scales(kw.get("scales"), &ctx)?;
+                let cap = parse_sweep_cap(kw.get("cap"), &ctx)?;
+                if scales.is_some()
+                    || cap != sculta_core::curves::SweepCap::Flat
+                    || (scale_end - 1.0).abs() > 1e-6
+                {
+                    sculta_core::curves::make_tube_tapered(
+                        &pts,
+                        r,
+                        segs,
+                        closed,
+                        scale_end,
+                        scales.as_deref(),
+                        cap,
+                        op_id,
+                    )
                     .map_err(|e| format!("{ctx}: {e}"))?
+                } else {
+                    sculta_core::primitives::make_tube(&pts, r, segs, closed, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                }
             }
             "extrude2d" => {
                 let prof_val = kw
@@ -3567,6 +3592,8 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(1.0);
+                let scales = parse_opt_scales(kw.get("scales"), &ctx)?;
+                let cap = parse_sweep_cap(kw.get("cap"), &ctx)?;
                 let twist_deg = kw
                     .get("twist")
                     .or_else(|| kw.get("twist_deg"))
@@ -3577,9 +3604,21 @@ impl<'a> Parser<'a> {
                     .get("up")
                     .map(|v| parse_dir_vec(v, &ctx))
                     .transpose()?;
-                if (scale_end - 1.0).abs() > 1e-6 || twist_deg.abs() > 1e-6 {
-                    sculta_core::curves::make_sweep_advanced_with_up(
-                        &prof, &path, scale_end, twist_deg, closed, up, op_id,
+                if scales.is_some()
+                    || cap != sculta_core::curves::SweepCap::Flat
+                    || (scale_end - 1.0).abs() > 1e-6
+                    || twist_deg.abs() > 1e-6
+                {
+                    sculta_core::curves::make_sweep_advanced_ex(
+                        &prof,
+                        &path,
+                        scale_end,
+                        scales.as_deref(),
+                        twist_deg,
+                        closed,
+                        up,
+                        cap,
+                        op_id,
                     )
                     .map_err(|e| format!("{ctx}: {e}"))?
                 } else {
@@ -5478,6 +5517,35 @@ impl<'a> Parser<'a> {
 
 pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
     eval_pipe_typed(scene, src).map_err(|e| e.to_string())
+}
+
+fn parse_opt_scales(val: Option<&Val>, ctx: &str) -> Result<Option<Vec<f64>>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    let Val::List(items) = v else {
+        return Err(format!("{ctx}: scales must be a list of numbers"));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(item.as_num(ctx)?);
+    }
+    Ok(Some(out))
+}
+
+fn parse_sweep_cap(val: Option<&Val>, ctx: &str) -> Result<sculta_core::curves::SweepCap, String> {
+    let Some(v) = val else {
+        return Ok(sculta_core::curves::SweepCap::Flat);
+    };
+    let s = v.as_str(ctx)?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "flat" => Ok(sculta_core::curves::SweepCap::Flat),
+        "round" => Ok(sculta_core::curves::SweepCap::Round),
+        "round_tip" | "roundtip" => Ok(sculta_core::curves::SweepCap::RoundTip),
+        _ => Err(format!(
+            "{ctx}: unknown cap style '{s}' (expected \"flat\", \"round\", or \"round_tip\")"
+        )),
+    }
 }
 
 fn parse_dir_vec(v: &Val, ctx: &str) -> Result<Vec3, String> {

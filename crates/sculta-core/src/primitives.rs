@@ -2548,7 +2548,14 @@ pub(crate) fn add_sweep_rings(
     for k in 0..seg_count {
         let (a, b) = (path[k], path[(k + 1) % n]);
         let min_run = 1e-9 * (b - a).len();
-        if rings[k].iter().zip(&rings[(k + 1) % n]).any(|(p, q)| (*q - *p).dot(dirs[k]) <= min_run) {
+        let ra = &rings[k];
+        let rb = &rings[(k + 1) % n];
+        let count = ra.len().max(rb.len());
+        if (0..count).any(|idx| {
+            let p = ra[idx % ra.len()];
+            let q = rb[idx % rb.len()];
+            (q - p).dot(dirs[k]) <= min_run
+        }) {
             return Err(format!(
                 "{what}: the segment from ({}, {}, {}) to ({}, {}, {}) is too short for the miter joints at its ends, so the sweep self-intersects (lengthen it, soften the turn or shrink the cross-section)",
                 a.x, a.y, a.z, b.x, b.y, b.z

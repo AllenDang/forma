@@ -4254,7 +4254,7 @@ pub fn op_vcolor(mesh: &PolyMesh, params: &VColorParams) -> Result<PolyMesh, Str
         None => vec![true; out.faces.len()],
     };
 
-    let corner_normals = if out.smooth_angle_deg.is_some() {
+    let corner_normals = if out.has_any_smooth() {
         Some(out.compute_corner_normals_flat())
     } else {
         None

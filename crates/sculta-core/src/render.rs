@@ -1349,7 +1349,7 @@ fn render_framebuffer(
         double_sided: bool,
     }
 
-    let corner_normals = if mesh.smooth_angle_deg.is_some() {
+    let corner_normals = if mesh.has_any_smooth() {
         Some(mesh.compute_corner_normals_flat())
     } else {
         None
@@ -1468,10 +1468,15 @@ fn render_framebuffer(
 
     let blend_faces = blend::prepare(mesh, &face_normals, &translucent_faces);
 
-    // Collect crisp feature edges (respecting smooth_angle_deg so smooth curved surfaces stay clean)
+    // Collect crisp feature edges (respecting smooth_angle_deg / per-part smooth_spans so smooth curved surfaces stay clean)
     edge_runs.sort_unstable_by_key(|&(k, _)| k);
-    let edge_angle_deg = mesh.smooth_angle_deg.map(|a| a.clamp(22.0, 89.0)).unwrap_or(22.0);
-    let cos_thresh = edge_angle_deg.to_radians().cos();
+    let has_smooth_spans = !mesh.smooth_spans().is_empty();
+    let global_edge_cos = mesh
+        .smooth_angle_deg
+        .map(|a| a.clamp(22.0, 89.0))
+        .unwrap_or(22.0)
+        .to_radians()
+        .cos();
     let mut feature_edges: Vec<(usize, usize)> = Vec::new();
     let mut ei = 0usize;
     while ei < edge_runs.len() {
@@ -1483,8 +1488,29 @@ fn render_framebuffer(
         let is_sharp = if options.mode == RenderMode::Wire || ej - ei != 2 {
             true
         } else {
-            let n0 = face_normals[edge_runs[ei].1 as usize];
-            let n1 = face_normals[edge_runs[ei + 1].1 as usize];
+            let f0 = edge_runs[ei].1 as usize;
+            let f1 = edge_runs[ei + 1].1 as usize;
+            let n0 = face_normals[f0];
+            let n1 = face_normals[f1];
+            let cos_thresh = if has_smooth_spans {
+                let c0 = mesh
+                    .face_smooth_policy(f0)
+                    .0
+                    .map(|a| a.clamp(22.0, 89.0))
+                    .unwrap_or(22.0)
+                    .to_radians()
+                    .cos();
+                let c1 = mesh
+                    .face_smooth_policy(f1)
+                    .0
+                    .map(|a| a.clamp(22.0, 89.0))
+                    .unwrap_or(22.0)
+                    .to_radians()
+                    .cos();
+                c0.max(c1)
+            } else {
+                global_edge_cos
+            };
             n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh
         };
         if is_sharp {
