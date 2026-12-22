@@ -615,6 +615,20 @@ pub fn make_sweep_advanced(
     closed: bool,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    make_sweep_advanced_with_up(profile_2d, path, scale_end, twist_deg, closed, None, op_id)
+}
+
+/// Advanced 3D rail sweep supporting linear taper (`scale_end`), progressive twist (`twist_deg`),
+/// and an optional upright reference direction `up`.
+pub fn make_sweep_advanced_with_up(
+    profile_2d: &[(f64, f64)],
+    path: &[Vec3],
+    scale_end: f64,
+    twist_deg: f64,
+    closed: bool,
+    up: Option<Vec3>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if profile_2d.len() < 3 {
         return Err("sweep requires >= 3 profile points".into());
     }
@@ -632,12 +646,20 @@ pub fn make_sweep_advanced(
     let mut m = PolyMesh::new();
     let twist_rad = twist_deg.to_radians();
     let sc_end = scale_end.clamp(0.05, 10.0);
-    let rings = crate::primitives::add_sweep_rings(&mut m, path, closed, Vec3::Z, "sweep", &|i| {
-        let u = (i as f64) / ((n - 1).max(1) as f64);
-        let sc = 1.0 + (sc_end - 1.0) * u;
-        let (st, ct) = (twist_rad * u).sin_cos();
-        prof.iter().map(|&(px, py)| ((px * ct - py * st) * sc, (px * st + py * ct) * sc)).collect()
-    })?;
+    let rings = crate::primitives::add_sweep_rings(
+        &mut m,
+        path,
+        closed,
+        Vec3::Z,
+        up,
+        "sweep",
+        &|i| {
+            let u = (i as f64) / ((n - 1).max(1) as f64);
+            let sc = 1.0 + (sc_end - 1.0) * u;
+            let (st, ct) = (twist_rad * u).sin_cos();
+            prof.iter().map(|&(px, py)| ((px * ct - py * st) * sc, (px * st + py * ct) * sc)).collect()
+        },
+    )?;
 
     let seg_count = if closed { n } else { n - 1 };
     let np = prof.len();

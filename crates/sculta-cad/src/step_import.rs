@@ -299,7 +299,7 @@ impl ParsedStep {
         let mut total_curves: BTreeMap<String, usize> = BTreeMap::new();
 
         for (&id, ent) in &self.entities {
-            if ent.kind != "MANIFOLD_SOLID_BREP" {
+            if ent.kind != "MANIFOLD_SOLID_BREP" && ent.kind != "BREP_WITH_VOIDS" {
                 continue;
             }
             let parts = split_top_level(&ent.args);
@@ -324,7 +324,7 @@ impl ParsedStep {
                     for (bid, _) in bounds {
                         for (ec_id, _) in self.bound_edges(bid) {
                             if seen_edges.insert(ec_id, ()).is_none() {
-                                if let Some((_, _, cid)) = self.parse_edge_curve(ec_id) {
+                                if let Some((_, _, cid, _)) = self.parse_edge_curve(ec_id) {
                                     let cname = self.curve_kind_name(cid);
                                     *curves.entry(cname.clone()).or_insert(0) += 1;
                                     *total_curves.entry(cname).or_insert(0) += 1;
@@ -374,7 +374,7 @@ impl ParsedStep {
 
         let mut added = 0usize;
         for (&msb_id, ent) in &self.entities {
-            if ent.kind != "MANIFOLD_SOLID_BREP" {
+            if ent.kind != "MANIFOLD_SOLID_BREP" && ent.kind != "BREP_WITH_VOIDS" {
                 continue;
             }
             let parts = split_top_level(&ent.args);
@@ -736,7 +736,7 @@ impl ParsedStep {
         edges
     }
 
-    fn parse_edge_curve(&self, ec_id: usize) -> Option<(usize, usize, usize)> {
+    fn parse_edge_curve(&self, ec_id: usize) -> Option<(usize, usize, usize, bool)> {
         let ent = self.entities.get(&ec_id)?;
         if ent.kind != "EDGE_CURVE" {
             return None;
@@ -745,44 +745,68 @@ impl ParsedStep {
         if parts.len() < 4 {
             return None;
         }
+        let same_sense = parts.get(4).and_then(|s| parse_bool(s)).unwrap_or(true);
         Some((
             parse_ref(parts[1])?,
             parse_ref(parts[2])?,
             parse_ref(parts[3])?,
+            same_sense,
         ))
+    }
+
+    fn resolve_curve_entity(&self, mut cid: usize) -> Option<&RawEntity> {
+        for _ in 0..8 {
+            let ent = self.entities.get(&cid)?;
+            match ent.kind.as_str() {
+                "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "TRIMMED_CURVE" => {
+                    let parts = split_top_level(&ent.args);
+                    cid = parts.get(1).and_then(|s| parse_ref(s))?;
+                }
+                _ => return Some(ent),
+            }
+        }
+        self.entities.get(&cid)
     }
 
     fn collect_face_loops(&self, bounds: &[(usize, bool)]) -> Vec<(Vec<Vec3>, bool)> {
         let mut out = Vec::new();
         for &(bid, is_outer) in bounds {
-            let mut pts: Vec<Vec3> = Vec::new();
-            for (ec_id, ss) in self.bound_edges(bid) {
-                let seg = self.sample_edge_curve(ec_id, ss);
-                for p in seg {
-                    if pts.last().is_none_or(|&prev| (p - prev).len() > 1e-7) {
-                        pts.push(p);
+            let raw_edges = self.bound_edges(bid);
+            let sub_loops = split_seam_edge_loop(raw_edges);
+            let multi = sub_loops.len() > 1;
+            for (idx, edges) in sub_loops.into_iter().enumerate() {
+                let mut pts: Vec<Vec3> = Vec::new();
+                for (ec_id, ss) in edges {
+                    let seg = self.sample_edge_curve(ec_id, ss);
+                    for p in seg {
+                        if pts.last().is_none_or(|&prev| (p - prev).len() > 1e-7) {
+                            pts.push(p);
+                        }
                     }
                 }
-            }
-            if pts.len() >= 2 && pts.last().is_some_and(|&last| (pts[0] - last).len() <= 1e-7) {
-                pts.pop();
-            }
-            if pts.len() >= 3 {
-                out.push((pts, is_outer));
+                if pts.len() >= 2 && pts.last().is_some_and(|&last| (pts[0] - last).len() <= 1e-7) {
+                    pts.pop();
+                }
+                if pts.len() >= 3 {
+                    // When a seam splits a single periodic face bound into two closed rims
+                    // (e.g. top and bottom circles of a cylinder), both rims are boundary loops.
+                    out.push((pts, is_outer && (!multi || idx == 0)));
+                }
             }
         }
         out
     }
 
     fn sample_edge_curve(&self, ec_id: usize, same_sense: bool) -> Vec<Vec3> {
-        let Some((vp0, vp1, cid)) = self.parse_edge_curve(ec_id) else {
+        let Some((vp0, vp1, cid, ec_same_sense)) = self.parse_edge_curve(ec_id) else {
             return Vec::new();
         };
         let (Some(p0), Some(p1)) = (self.vertex_point(vp0), self.vertex_point(vp1)) else {
             return Vec::new();
         };
         let (start, end) = if same_sense { (p0, p1) } else { (p1, p0) };
-        let Some(cent) = self.entities.get(&cid) else {
+        let curve_sense = same_sense == ec_same_sense;
+        let Some(cent) = self.resolve_curve_entity(cid) else {
             return vec![start, end];
         };
         match cent.kind.as_str() {
@@ -809,7 +833,7 @@ impl ParsedStep {
                     },
                     start,
                     end,
-                    same_sense,
+                    curve_sense,
                     24,
                 )
             }
@@ -838,7 +862,7 @@ impl ParsedStep {
                     },
                     start,
                     end,
-                    same_sense,
+                    curve_sense,
                     24,
                 )
             }
@@ -849,7 +873,7 @@ impl ParsedStep {
                     .into_iter()
                     .filter_map(|id| self.cartesian_point(id))
                     .collect();
-                if !same_sense {
+                if !curve_sense {
                     pts.reverse();
                 }
                 if pts.len() >= 2 { pts } else { vec![start, end] }
@@ -877,7 +901,7 @@ impl ParsedStep {
     }
 
     fn curve_kind_name(&self, cid: usize) -> String {
-        let Some(ent) = self.entities.get(&cid) else {
+        let Some(ent) = self.resolve_curve_entity(cid) else {
             return "Unknown".into();
         };
         match ent.kind.as_str() {
@@ -1048,6 +1072,44 @@ impl ParsedStep {
     }
 }
 
+/// Split a cyclic edge loop along non-crossing seam edge pairs (the same `EDGE_CURVE` traversed
+/// once forward and once in reverse, as OCCT writes for periodic cylinder/cone/sphere faces) into
+/// its constituent closed boundary rim loops. Crossing seam pairs (e.g. a full torus `[+u,+v,-u,-v]`)
+/// are left intact so both parametric directions remain represented.
+fn split_seam_edge_loop(edges: Vec<(usize, bool)>) -> Vec<Vec<(usize, bool)>> {
+    if edges.len() < 2 {
+        return if edges.is_empty() {
+            Vec::new()
+        } else {
+            vec![edges]
+        };
+    }
+    for i in 0..edges.len() {
+        for j in (i + 1)..edges.len() {
+            if edges[i].0 == edges[j].0 && edges[i].1 != edges[j].1 {
+                let inside = &edges[i + 1..j];
+                let crosses = inside.iter().any(|&(ec, ss)| {
+                    edges[..i]
+                        .iter()
+                        .chain(&edges[j + 1..])
+                        .any(|&(oec, oss)| oec == ec && oss != ss)
+                });
+                if crosses {
+                    continue;
+                }
+                let sub_a = inside.to_vec();
+                let mut sub_b = Vec::with_capacity(edges.len() - (j - i) - 1);
+                sub_b.extend_from_slice(&edges[j + 1..]);
+                sub_b.extend_from_slice(&edges[..i]);
+                let mut out = split_seam_edge_loop(sub_a);
+                out.extend(split_seam_edge_loop(sub_b));
+                return out;
+            }
+        }
+    }
+    vec![edges]
+}
+
 fn sample_conic_arc(
     frame: &ConicFrame,
     start: Vec3,
@@ -1116,7 +1178,21 @@ fn tessellate_planar_face(
     let v = normal.cross(u).normalized();
     let proj = |p: Vec3| ((p - origin).dot(u), (p - origin).dot(v));
 
-    let outer_idx = loops.iter().position(|&(_, is_out)| is_out).unwrap_or(0);
+    let outer_idx = loops
+        .iter()
+        .position(|&(_, is_out)| is_out)
+        .unwrap_or_else(|| {
+            loops
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    let aa = signed_area_2d(&a.0.iter().map(|&p| proj(p)).collect::<Vec<_>>()).abs();
+                    let ab = signed_area_2d(&b.0.iter().map(|&p| proj(p)).collect::<Vec<_>>()).abs();
+                    aa.total_cmp(&ab)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
     let mut outer_2d: Vec<(f64, f64)> = loops[outer_idx].0.iter().map(|&p| proj(p)).collect();
     let mut outer_3d = loops[outer_idx].0.clone();
     if signed_area_2d(&outer_2d) < 0.0 {

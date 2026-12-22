@@ -190,7 +190,7 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "deform" => Some("deform(\"bend\"|\"twist\"|\"taper\", axis=x|y|z, angle=45, factor=0.5, subdivs=0) | deform(\"curve\", path=[(x,y,z),...], axis=x|y|z) | deform(\"lattice\", corners=[8 pts])"),
         "bezier" => Some("bezier([(x,y,z),...], segs=24)"),
         "nurbs" | "bspline" => Some("nurbs([(x,y,z),...], degree=3, segs=32, weights=)"),
-        "sweep" => Some("sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)"),
+        "sweep" => Some("sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false, up=)"),
         "unwrap" | "uv" => Some("unwrap(angle=45, margin=0.01)"),
         "tangents" => Some("tangents(mode=\"mikk\"|\"radial\", origin=(x,y,z), axis=z)"),
         "decal_anchor" | "anchor" => Some("decal_anchor(name, size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode=)"),
@@ -242,7 +242,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `bezier([(x,y,z),...], segs=24)` -> returns 3D path list for `tube()`, `sweep()`, `deform(\"curve\")`\n\
              - `nurbs([(x,y,z),...], degree=3, segs=32, weights=)` -> clamped Cox-de Boor NURBS 3D path\n\
              - `extrude2d(profile_or_region, z0, z1, holes=[[(x,y),...], ...])` -> watertight extrusion with automatic multi-loop hole/island nesting\n\
-             - `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` -> tapered/twisted 3D rail sweep"
+             - `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false, up=)` -> tapered/twisted 3D rail sweep (pass `up=(0,0,1)` to keep the section upright on turning/climbing paths)"
         ),
         "uv" | "normals" => Ok(
             "Sculta-Pipe // Smooth Normals, Tangents & LSCM UVs:\n\

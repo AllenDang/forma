@@ -1177,7 +1177,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "rot", "rotate", "at", "center", "z0"],
         "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
-        "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
+        "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "up", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" => &["path", "yup", "frames"],
@@ -1979,6 +1979,16 @@ impl<'a> Parser<'a> {
                     used_bool_op = true;
                 }
                 let (pos_args, kw_args) = args_res?;
+                if let Some(mdef) = self.macros.get(&op_name).cloned() {
+                    first_pipe = false;
+                    pipe_certs = None;
+                    pipe_checks = (None, None);
+                    let mut call_pos = Vec::with_capacity(pos_args.len() + 1);
+                    call_pos.push(cur);
+                    call_pos.extend(pos_args);
+                    cur = self.eval_macro_call(&op_name, mdef, call_pos, kw_args, line)?;
+                    continue;
+                }
                 if is_sketch_pipe_op(&op_name) {
                     first_pipe = false;
                     pipe_certs = None;
@@ -3563,13 +3573,17 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(0.0);
+                let up = kw
+                    .get("up")
+                    .map(|v| parse_dir_vec(v, &ctx))
+                    .transpose()?;
                 if (scale_end - 1.0).abs() > 1e-6 || twist_deg.abs() > 1e-6 {
-                    sculta_core::curves::make_sweep_advanced(
-                        &prof, &path, scale_end, twist_deg, closed, op_id,
+                    sculta_core::curves::make_sweep_advanced_with_up(
+                        &prof, &path, scale_end, twist_deg, closed, up, op_id,
                     )
                     .map_err(|e| format!("{ctx}: {e}"))?
                 } else {
-                    sculta_core::primitives::make_sweep(&prof, &path, closed, op_id)
+                    sculta_core::primitives::make_sweep_with_up(&prof, &path, closed, up, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 }
             }
