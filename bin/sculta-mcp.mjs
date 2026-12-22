@@ -396,15 +396,47 @@ function consumedHelperExportNote(session, isScene) {
   return `note: scene includes ${helpers.length} consumed helper(s) [${helpers.join(", ")}]; prefix with '_' or del() to omit`;
 }
 
+const MAX_IMPORT_BYTES = 32 * 1024 * 1024;
+
+function stripPipeComments(code) {
+  let out = "";
+  let quote = null;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < code.length) {
+        out += code[++i];
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+    } else if (ch === "#") {
+      while (i < code.length && code[i] !== "\n") i++;
+      if (i < code.length) out += "\n";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 async function preloadLocalAssets(session, code) {
-  const re = /\b(?:load|import)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
+  const cleaned = stripPipeComments(code);
+  const re = /\b(?:load|import|load_scene|load_solid)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
   const seen = new Set();
-  for (const m of code.matchAll(re)) {
+  for (const m of cleaned.matchAll(re)) {
     const key = m[1].trim();
     if (!key || seen.has(key)) continue;
     seen.add(key);
     assertInsideRoots(key, "load() path");
     try {
+      const info = await stat(key);
+      if (!info.isFile() || info.size > MAX_IMPORT_BYTES) continue;
       const bytes = await readFile(key);
       session.insertAsset(key, bytes);
     } catch {

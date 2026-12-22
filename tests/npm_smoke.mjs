@@ -762,10 +762,32 @@ section(flange, 0.0)
   const topViewBytes = await renderPng(twoPartCode, 128, { scene: true, view: "top", strict: true });
   assert.equal(topViewBytes[0], 0x89);
   assert.equal(topViewBytes[1], 0x50);
-  console.log("PASS 3/5: CLI bin/sculta.mjs (eval --strict, --unit mm, --scene, --view, exit codes, .glb/.png/.svg)");
 
-  // 3. Test every recipe inside SKILL.md via npm WASM CLI + verify packaged docs/llms.txt links (#102, #103)
-  const skillMd = readFileSync(join(ROOT, "SKILL.md"), "utf-8");
+  // #794: `sculta inspect <file>` and CLI `load()` asset preloading in WASM CLI.
+  {
+    const fixtureStl = join(ROOT, "tests", "e2e", "fixtures", "cube_40mm.stl");
+    const inspText = execFileSync(process.execPath, [cli, "inspect", fixtureStl], {
+      encoding: "utf-8",
+    });
+    assert.ok(inspText.includes("WT=ok") && inspText.includes("vol="), `inspect output: ${inspText}`);
+    const inspJson = JSON.parse(
+      execFileSync(process.execPath, [cli, "inspect", "--json", fixtureStl], {
+        encoding: "utf-8",
+      })
+    );
+    assert.equal(inspJson.ok, true);
+    assert.equal(inspJson.invariants.watertight, true);
+
+    const loadedEval = execFileSync(process.execPath, [cli, "eval", "--strict", "-"], {
+      input: `a = load(${JSON.stringify(fixtureStl)})\n`,
+      encoding: "utf-8",
+    });
+    assert.ok(loadedEval.includes("WT=ok") && loadedEval.includes("NM=0"), `CLI load(): ${loadedEval}`);
+  }
+  console.log("PASS 3/5: CLI bin/sculta.mjs (eval --strict, inspect, load(), --unit mm, --scene, --view, exit codes, .glb/.png/.svg)");
+
+  // 3. Test every recipe inside skills/sculta/SKILL.md via npm WASM CLI + verify packaged docs/llms.txt links (#102, #103, #790)
+  const skillMd = readFileSync(join(ROOT, "skills", "sculta", "SKILL.md"), "utf-8");
   const recipes = [...skillMd.matchAll(/```sculta\r?\n([\s\S]*?)\r?\n```/g)].map((m) => m[1]);
   assert.equal(recipes.length, 5, "SKILL.md has 5 recipes");
   const docsReadme = readFileSync(join(ROOT, "docs", "README.md"), "utf-8");
@@ -1264,6 +1286,9 @@ section(flange, 0.0)
     { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { paths: ["rel-parts/b.stl"] } } },
     { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: 'c = load("rel.glb")' } } },
     { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "export", arguments: { path: "../rel-escape.glb" } } },
+    // #794: load_solid() / load_scene() preload and commented-out load() must not trip --root.
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "eval", arguments: { code: 'd = load_solid("rel.glb")' } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "eval", arguments: { code: '# load("../outside.stl")\np = box(1,1,1)' } } },
   ];
   const relRun = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs"), "--root", rootDir, "--log", "rel.jsonl"], {
     cwd: outsideDir,
@@ -1273,7 +1298,7 @@ section(flange, 0.0)
   });
   assert.equal(relRun.status, 0, relRun.stderr);
   const relResps = relRun.stdout.trim().split("\n").map((l) => JSON.parse(l));
-  for (const i of [0, 1, 2]) {
+  for (const i of [0, 1, 2, 4, 5]) {
     assert.equal(relResps[i].result.isError, false, relResps[i].result.content[0].text);
   }
   assert.ok(relResps[3].result.content[0].text.includes("outside the allowed --root"), relResps[3].result.content[0].text);

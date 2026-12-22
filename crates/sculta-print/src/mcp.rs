@@ -257,7 +257,10 @@ fn check_out_paths(roots: &[PathBuf], paths: &[Option<&String>]) -> std::result:
     Ok(())
 }
 
-fn handle_print_check(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
+fn handle_print_check(
+    args: &Value,
+    roots: &[PathBuf],
+) -> std::result::Result<(String, Option<Vec<u8>>), String> {
     let heatmap_out = opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out")?.map(str::to_string);
     check_out_paths(roots, &[heatmap_out.as_ref()])?;
     let resolved = resolve_common(args, roots)?;
@@ -266,14 +269,17 @@ fn handle_print_check(args: &Value, roots: &[PathBuf]) -> std::result::Result<St
         .loaded_mm
         .audit(resolved.printer, resolved.material, &DfmOptions::default());
 
-    if let Some(ref hm_path) = heatmap_out {
+    let heatmap_png = if let Some(ref hm_path) = heatmap_out {
         let png = resolved
             .loaded_mm
             .render_heatmap_png(&report, 512)
             .map_err(|e| e.to_string())?;
         std::fs::write(hm_path, &png)
             .map_err(|e| format!("failed writing heatmap '{hm_path}': {e}"))?;
-    }
+        Some(png)
+    } else {
+        None
+    };
 
     let out = McpCheckOutput::from_report(
         report,
@@ -281,10 +287,14 @@ fn handle_print_check(args: &Value, roots: &[PathBuf]) -> std::result::Result<St
         resolved.unit_scale,
         heatmap_out,
     );
-    serde_json::to_string(&out).map_err(|e| format!("json serialization failed: {e}"))
+    let text = serde_json::to_string(&out).map_err(|e| format!("json serialization failed: {e}"))?;
+    Ok((text, heatmap_png))
 }
 
-fn handle_print_prep(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
+fn handle_print_prep(
+    args: &Value,
+    roots: &[PathBuf],
+) -> std::result::Result<(String, Option<Vec<u8>>), String> {
     let out_path = opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out")?.map(str::to_string);
     let heatmap_out = opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out")?.map(str::to_string);
     check_out_paths(roots, &[out_path.as_ref(), heatmap_out.as_ref()])?;
@@ -309,13 +319,16 @@ fn handle_print_prep(args: &Value, roots: &[PathBuf]) -> std::result::Result<Str
         std::fs::write(p, &bytes).map_err(|e| format!("failed writing '{path_str}': {e}"))?;
     }
 
-    if let Some(ref hm_path) = heatmap_out {
+    let heatmap_png = if let Some(ref hm_path) = heatmap_out {
         let png = oriented
             .render_heatmap_png(&orient_res.report, 512)
             .map_err(|e| e.to_string())?;
         std::fs::write(hm_path, &png)
             .map_err(|e| format!("failed writing heatmap '{hm_path}': {e}"))?;
-    }
+        Some(png)
+    } else {
+        None
+    };
 
     // Skip the winning candidate already reported in `best`, keeping up to 3 distinct alternatives.
     let top_candidates: Vec<OrientCandidate> = orient_res
@@ -339,7 +352,8 @@ fn handle_print_prep(args: &Value, roots: &[PathBuf]) -> std::result::Result<Str
         out: out_path,
         heatmap_out,
     };
-    serde_json::to_string(&out).map_err(|e| format!("json serialization failed: {e}"))
+    let text = serde_json::to_string(&out).map_err(|e| format!("json serialization failed: {e}"))?;
+    Ok((text, heatmap_png))
 }
 
 fn handle_print_export(args: &Value, roots: &[PathBuf]) -> std::result::Result<String, String> {
@@ -490,15 +504,15 @@ fn handle_tool_call(
     name: &str,
     args: &Value,
     roots: &[PathBuf],
-) -> std::result::Result<String, String> {
+) -> std::result::Result<(String, Option<Vec<u8>>), String> {
     if !args.is_object() {
         return Err("'arguments' must be an object".into());
     }
     match name {
         "print_check" => handle_print_check(args, roots),
         "print_prep" => handle_print_prep(args, roots),
-        "print_export" => handle_print_export(args, roots),
-        "print_profiles" => handle_print_profiles(args),
+        "print_export" => handle_print_export(args, roots).map(|t| (t, None)),
+        "print_profiles" => handle_print_profiles(args).map(|t| (t, None)),
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -571,25 +585,38 @@ pub fn handle_jsonrpc_value_with_roots(req: &Value, roots: &[PathBuf]) -> Option
                 None | Some(Value::Null) => json!({}),
                 Some(v) => v.clone(),
             };
-            let (is_err, text) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_tool_call(name, &args, roots)
-            })) {
-                Ok(Ok(text)) => (false, text),
-                Ok(Err(e)) => (true, format!("ERR: {e}")),
-                Err(payload) => {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("internal panic");
-                    (true, format!("ERR: internal panic in tool '{name}': {msg}"))
-                }
-            };
+            let (is_err, text, inline_png) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_tool_call(name, &args, roots)
+                })) {
+                    Ok(Ok((text, png))) => (false, text, png),
+                    Ok(Err(e)) => (true, format!("ERR: {e}"), None),
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("internal panic");
+                        (
+                            true,
+                            format!("ERR: internal panic in tool '{name}': {msg}"),
+                            None,
+                        )
+                    }
+                };
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            if let Some(png_bytes) = inline_png {
+                content.push(json!({
+                    "type": "image",
+                    "mimeType": "image/png",
+                    "data": sculta_core::base64_encode(&png_bytes),
+                }));
+            }
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "content": [{ "type": "text", "text": text }],
+                    "content": content,
                     "isError": is_err
                 }
             })

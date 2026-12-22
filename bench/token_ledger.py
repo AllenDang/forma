@@ -467,12 +467,12 @@ def cmd_compare_historical(args: argparse.Namespace) -> int:
 
     # Quantify test-setup skill/doc inflation when an external coding agent reads repo docs across N turns
     doc_sizes = {}
-    for rel in ["SKILL.md", "AGENTS.md", "llms.txt", "docs/reference/language-and-formats.md"]:
+    for rel in ["skills/sculta/SKILL.md", "AGENTS.md", "llms.txt", "docs/reference/language-and-formats.md"]:
         p = REPO_ROOT / rel
         if p.is_file():
             doc_sizes[rel] = COUNT_TOKENS(p.read_text(encoding="utf-8", errors="replace"))
 
-    skill_toks = doc_sizes.get("SKILL.md", 0)
+    skill_toks = doc_sizes.get("skills/sculta/SKILL.md", 0)
     setup_effect = {
         "skill_md_tokens": skill_toks,
         "agents_md_tokens": doc_sizes.get("AGENTS.md", 0),
@@ -676,7 +676,7 @@ def cmd_outside_judge(args: argparse.Namespace) -> int:
     spec = subprocess.run([str(sculta_bin), "spec"], capture_output=True, text=True, check=True).stdout.strip()
     skill_extra = ""
     if args.include_skill:
-        skill_extra = "\n\n" + (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        skill_extra = "\n\n" + (REPO_ROOT / "skills/sculta/SKILL.md").read_text(encoding="utf-8")
     sys_sculta = (
         "You are a precision 3D CAD agent using Sculta-Pipe. Output ONLY one fenced ```pipe``` code block "
         f"producing a watertight manifold solid matching every dimension.\n\n{spec}{skill_extra}"

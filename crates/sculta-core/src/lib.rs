@@ -46,6 +46,7 @@ pub mod uv;
 pub mod uv_policy;
 
 pub use analytic::{AnalyticSurface, SurfaceRef, MIN_ANALYTIC_CURVED_SEGS};
+pub use codecs::base64_encode;
 pub use convert::{
     convert_bytes, convert_file, ConvertError, ConvertOptions, ConvertReport, Encoding, Format,
     PartMode, UpAxis,
