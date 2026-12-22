@@ -715,14 +715,19 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
     };
     let mut group_has_uvs = vec![force_tangents; num_groups];
     let mut group_has_colors = vec![false; num_groups];
-    let mut group_face_counts = vec![0usize; num_groups];
+    let mut group_tri_counts = vec![0usize; num_groups];
+    let mut group_quad_counts = vec![0usize; num_groups];
+    let has_surfaces = !mesh.surfaces.is_empty();
     for f in &mesh.faces {
         let gid = if has_mats {
             (f.mat_id as usize).min(num_groups - 1)
         } else {
             0
         };
-        group_face_counts[gid] += 1;
+        group_tri_counts[gid] += f.verts.len().saturating_sub(2);
+        if f.verts.len() == 4 {
+            group_quad_counts[gid] += 1;
+        }
         if !f.uvs.is_empty() && f.uvs.len() == f.verts.len() {
             group_has_uvs[gid] = true;
         }
@@ -775,8 +780,17 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
     }
 
     impl GroupBuilder {
-        fn with_face_hint(nf: usize, has_uvs: bool, has_cols: bool) -> Self {
-            let v_est = nf * 4;
+        fn with_counts(
+            n_tris: usize,
+            n_quads: usize,
+            mesh_verts: usize,
+            has_uvs: bool,
+            has_cols: bool,
+            has_surfaces: bool,
+        ) -> Self {
+            // Right-size reservations from actual triangle/vertex counts instead of `4 * faces`,
+            // avoiding ~2 GiB of empty weld-table/key capacity on multi-million-triangle meshes (#820).
+            let v_est = (n_tris / 2 + 2).min(mesh_verts.max(1)).max(4);
             let cap = (v_est * 2).next_power_of_two().max(64);
             Self {
                 positions: Vec::with_capacity(v_est),
@@ -791,9 +805,13 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
                 } else {
                     Vec::new()
                 },
-                indices: Vec::with_capacity(nf * 6),
-                tri_surfaces: Vec::with_capacity(nf * 2),
-                quad_tri_starts: Vec::with_capacity(nf),
+                indices: Vec::with_capacity(n_tris * 3),
+                tri_surfaces: if has_surfaces {
+                    Vec::with_capacity(n_tris)
+                } else {
+                    Vec::new()
+                },
+                quad_tri_starts: Vec::with_capacity(n_quads),
                 bmin: [f32::INFINITY; 3],
                 bmax: [f32::NEG_INFINITY; 3],
                 keys: Vec::with_capacity(v_est),
@@ -820,10 +838,13 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
 
     let mut groups: Vec<GroupBuilder> = (0..num_groups)
         .map(|gid| {
-            GroupBuilder::with_face_hint(
-                group_face_counts[gid],
+            GroupBuilder::with_counts(
+                group_tri_counts[gid],
+                group_quad_counts[gid],
+                mesh.verts.len(),
                 group_has_uvs[gid],
                 group_has_colors[gid],
+                has_surfaces,
             )
         })
         .collect();
@@ -979,7 +1000,9 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
             }
             if tri_idx[0] != tri_idx[1] && tri_idx[1] != tri_idx[2] && tri_idx[2] != tri_idx[0] {
                 grp.indices.extend_from_slice(&tri_idx);
-                grp.tri_surfaces.push(face_surf);
+                if has_surfaces {
+                    grp.tri_surfaces.push(face_surf);
+                }
                 emitted_for_face += 1;
             }
         }
@@ -1013,6 +1036,128 @@ fn pack_glb_primitives(mesh: &PolyMesh, yup: bool, scale: f64) -> Vec<PackedGlbP
             }
         })
         .collect()
+}
+
+/// Indexed triangle buffer for direct GPU/viewer upload (positions in mesh vertex order +
+/// triangulated `u32` triangle indices, #820).
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexedTriangles {
+    /// Interleaved `x, y, z` vertex positions (`3 * vertex_count` elements).
+    pub positions: Vec<f32>,
+    /// Triangle corner vertex indices (`3 * triangle_count` elements).
+    pub indices: Vec<u32>,
+}
+
+/// Export `mesh` as indexed triangles in its own vertex order with `map_pos` applied in `f64`
+/// before narrowing to `f32` (e.g. to center/normalize large world coordinates for WebGL/WebGPU, #820).
+pub fn export_indexed_triangles_mapped(
+    mesh: &PolyMesh,
+    mut map_pos: impl FnMut(Vec3) -> Vec3,
+) -> IndexedTriangles {
+    let nv = mesh.verts.len();
+    let n_tris: usize = mesh
+        .faces
+        .iter()
+        .map(|f| f.verts.len().saturating_sub(2))
+        .sum();
+    let mut positions = Vec::with_capacity(nv * 3);
+    for &p in &mesh.verts {
+        let q = map_pos(p);
+        positions.push(q.x as f32);
+        positions.push(q.y as f32);
+        positions.push(q.z as f32);
+    }
+    let mut indices = Vec::with_capacity(n_tris * 3);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let fv = &f.verts;
+        if fv.len() == 3 {
+            let (a, b, c) = (fv[0], fv[1], fv[2]);
+            if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                indices.push(a as u32);
+                indices.push(b as u32);
+                indices.push(c as u32);
+            }
+        } else if fv.len() > 3 {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                    indices.push(a as u32);
+                    indices.push(b as u32);
+                    indices.push(c as u32);
+                }
+            }
+        }
+    }
+    IndexedTriangles { positions, indices }
+}
+
+/// Export `mesh` as indexed triangles in its own vertex order (`f32` positions + `u32` indices, #820).
+pub fn export_indexed_triangles(mesh: &PolyMesh) -> IndexedTriangles {
+    export_indexed_triangles_mapped(mesh, |p| p)
+}
+
+/// Pack `mesh` into one exact-size little-endian byte buffer for zero-overhead WASM/viewer transfer (#820):
+/// `[vertex_count: u32, index_count: u32, positions: [f32; vertex_count * 3], indices: [u32; index_count]]`.
+pub fn write_indexed_triangles_bytes(
+    mesh: &PolyMesh,
+    mut map_pos: impl FnMut(Vec3) -> Vec3,
+) -> Result<Vec<u8>, String> {
+    let nv = mesh.verts.len();
+    if nv > u32::MAX as usize {
+        return Err(format!("mesh has {nv} vertices, exceeding u32 index limit"));
+    }
+    let mut n_tris = 0usize;
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let fv = &f.verts;
+        if fv.len() == 3 {
+            let (a, b, c) = (fv[0], fv[1], fv[2]);
+            if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                n_tris += 1;
+            }
+        } else if fv.len() > 3 {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                    n_tris += 1;
+                }
+            }
+        }
+    }
+    let index_count = n_tris
+        .checked_mul(3)
+        .filter(|&c| c <= u32::MAX as usize)
+        .ok_or_else(|| "mesh triangle index count exceeds u32".to_string())?;
+    let total_bytes = 8usize
+        .checked_add(nv.saturating_mul(12))
+        .and_then(|b| b.checked_add(index_count.saturating_mul(4)))
+        .ok_or_else(|| "indexed triangles byte size overflow".to_string())?;
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&(nv as u32).to_le_bytes());
+    out.extend_from_slice(&(index_count as u32).to_le_bytes());
+    for &p in &mesh.verts {
+        let q = map_pos(p);
+        out.extend_from_slice(&(q.x as f32).to_le_bytes());
+        out.extend_from_slice(&(q.y as f32).to_le_bytes());
+        out.extend_from_slice(&(q.z as f32).to_le_bytes());
+    }
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let fv = &f.verts;
+        if fv.len() == 3 {
+            let (a, b, c) = (fv[0], fv[1], fv[2]);
+            if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                out.extend_from_slice(&(a as u32).to_le_bytes());
+                out.extend_from_slice(&(b as u32).to_le_bytes());
+                out.extend_from_slice(&(c as u32).to_le_bytes());
+            }
+        } else if fv.len() > 3 {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                if a != b && b != c && c != a && a < nv && b < nv && c < nv {
+                    out.extend_from_slice(&(a as u32).to_le_bytes());
+                    out.extend_from_slice(&(b as u32).to_le_bytes());
+                    out.extend_from_slice(&(c as u32).to_le_bytes());
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O),

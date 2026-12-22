@@ -983,6 +983,101 @@ pub unsafe extern "C" fn sculta_session_features(
     })
 }
 
+/// Export the current or named part as one exact-size indexed-triangles buffer (`[nv: u32, ni: u32,
+/// positions: f32[nv*3], indices: u32[ni]]`) for WebGL/WebGPU viewers (#820). When `normalize != 0`,
+/// positions are centered and scaled into the unit box in `f64` before narrowing to `f32`.
+///
+/// # Safety
+///
+/// When `part_len > 0`, `part_ptr` must be valid for reads of `part_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_export_indexed_triangles(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    normalize: u32,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return s.set_err(e.to_string()),
+        };
+        let res = if normalize != 0 {
+            let bb = mesh.aabb();
+            let sz = bb.size();
+            let ext = sz.x.max(sz.y).max(sz.z);
+            let (center, inv) = if ext.is_finite() && ext > 0.0 {
+                (bb.center(), 1.0 / ext)
+            } else {
+                (sculta_core::math::Vec3::ZERO, 1.0)
+            };
+            sculta_core::export::write_indexed_triangles_bytes(&mesh, |p| (p - center) * inv)
+        } else {
+            sculta_core::export::write_indexed_triangles_bytes(&mesh, |p| p)
+        };
+        match res {
+            Ok(bytes) => s.set_ok_bytes(bytes),
+            Err(e) => s.set_err(e),
+        }
+    })
+}
+
+/// Check a caller-supplied flat `u32` buffer of `(face_a, face_b)` pairs with the exact
+/// self-intersection predicate (`1` = intersection proven, `0` = none in listed pairs, #828).
+///
+/// # Safety
+///
+/// When `part_len > 0`, `part_ptr` must be valid for reads of `part_len` bytes. When
+/// `pair_count > 0`, `pairs_ptr` must be valid for reads of `pair_count * 2` `u32` values.
+#[no_mangle]
+pub unsafe extern "C" fn sculta_session_face_pairs_self_intersect(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    pairs_ptr: *const u32,
+    pair_count: usize,
+) -> u32 {
+    // SAFETY: Caller upholds the `# Safety` contract for `part_ptr`/`part_len`.
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let pairs: Vec<(usize, usize)> = if pair_count == 0 {
+        Vec::new()
+    } else if pairs_ptr.is_null() {
+        return STATE.with(|st| st.borrow_mut().set_err("null pairs pointer".to_string()));
+    } else {
+        // SAFETY: Caller upholds `pairs_ptr` validity for `pair_count * 2` `u32` elements.
+        let raw = unsafe { std::slice::from_raw_parts(pairs_ptr, pair_count * 2) };
+        raw.chunks_exact(2)
+            .map(|c| (c[0] as usize, c[1] as usize))
+            .collect()
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return s.set_err(e.to_string()),
+        };
+        let hit = sculta_core::boolean::face_pairs_self_intersect(&mesh, &pairs);
+        s.set_ok_str(if hit { "true" } else { "false" })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

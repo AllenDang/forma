@@ -7366,6 +7366,81 @@ pub fn has_inverted_outer_shell(mesh: &PolyMesh) -> bool {
     false
 }
 
+/// Check a caller-supplied list of face index pairs for intersection using the exact unit frame,
+/// pair predicate, and argument order of the world-axis pass of [`check_self_intersections`] (#828).
+///
+/// Returning `true` proves the mesh is self-intersecting; returning `false` says nothing about
+/// unlisted pairs. Out-of-range, duplicate, self, and vertex-adjacent pairs are skipped.
+pub fn face_pairs_self_intersect(mesh: &PolyMesh, pairs: &[(usize, usize)]) -> bool {
+    if pairs.is_empty() || mesh.faces.len() < 2 {
+        return false;
+    }
+    let Some(frame) = SiFrame::new(mesh.aabb()) else {
+        return false;
+    };
+    let nv = mesh.verts.len();
+    let nf = mesh.faces.len();
+    for &(a_raw, b_raw) in pairs {
+        if a_raw == b_raw || a_raw >= nf || b_raw >= nf {
+            continue;
+        }
+        let (fa, fb) = if a_raw < b_raw { (a_raw, b_raw) } else { (b_raw, a_raw) };
+        let va_slice = &mesh.faces[fa].verts;
+        let vb_slice = &mesh.faces[fb].verts;
+        if va_slice.len() == 3 && vb_slice.len() == 3 {
+            let va = [va_slice[0], va_slice[1], va_slice[2]];
+            let vb = [vb_slice[0], vb_slice[1], vb_slice[2]];
+            if va[0] >= nv || va[1] >= nv || va[2] >= nv
+                || vb[0] >= nv || vb[1] >= nv || vb[2] >= nv
+            {
+                continue;
+            }
+            if va[0] == vb[0] || va[0] == vb[1] || va[0] == vb[2]
+                || va[1] == vb[0] || va[1] == vb[1] || va[1] == vb[2]
+                || va[2] == vb[0] || va[2] == vb[1] || va[2] == vb[2]
+            {
+                continue;
+            }
+            let Some(ta) = frame.triangle([mesh.verts[va[0]], mesh.verts[va[1]], mesh.verts[va[2]]]) else {
+                continue;
+            };
+            let Some(tb) = frame.triangle([mesh.verts[vb[0]], mesh.verts[vb[1]], mesh.verts[vb[2]]]) else {
+                continue;
+            };
+            if ta.aabb.overlaps(&tb.aabb, SI_AABB_EPS) && si_pair_overlaps(va, &ta, vb, &tb) {
+                return true;
+            }
+        } else {
+            for va in mesh.triangulate_face(fa) {
+                if va[0] >= nv || va[1] >= nv || va[2] >= nv {
+                    continue;
+                }
+                let Some(ta) = frame.triangle([mesh.verts[va[0]], mesh.verts[va[1]], mesh.verts[va[2]]]) else {
+                    continue;
+                };
+                for vb in mesh.triangulate_face(fb) {
+                    if vb[0] >= nv || vb[1] >= nv || vb[2] >= nv {
+                        continue;
+                    }
+                    if va[0] == vb[0] || va[0] == vb[1] || va[0] == vb[2]
+                        || va[1] == vb[0] || va[1] == vb[1] || va[1] == vb[2]
+                        || va[2] == vb[0] || va[2] == vb[1] || va[2] == vb[2]
+                    {
+                        continue;
+                    }
+                    let Some(tb) = frame.triangle([mesh.verts[vb[0]], mesh.verts[vb[1]], mesh.verts[vb[2]]]) else {
+                        continue;
+                    };
+                    if ta.aabb.overlaps(&tb.aabb, SI_AABB_EPS) && si_pair_overlaps(va, &ta, vb, &tb) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Fast BVH-accelerated geometric self-intersection detector for a single mesh.
 /// Checks every pair of non-adjacent triangles (sharing zero vertex indices and no coincident
 /// vertex coordinates) whose AABBs overlap, returning `true` if any pair crosses or overlaps in 3D.
@@ -7387,6 +7462,22 @@ pub fn check_self_intersections(mesh: &PolyMesh, budget: u64) -> OverlapCheck {
 pub fn check_self_intersections_with_witness(mesh: &PolyMesh, budget: u64) -> (OverlapCheck, Option<Vec3>) {
     if mesh.self_intersection_certified() {
         return (OverlapCheck::Clear, None);
+    }
+    // On large meshes (>= 100k faces) a short world-frame probe would always exhaust its budget
+    // and trigger up to 6 redundant BVH rebuilds; spend the full budget on the world frame first
+    // (#823). Smaller diagonal meshes still probe rotated frames cheaply first.
+    if mesh.faces.len() >= 100_000 {
+        let first = self_intersection_pass(mesh, None, budget);
+        if first.0 != OverlapCheck::Unverified || budget <= OVERLAP_WORLD_BUDGET {
+            return first;
+        }
+        let probe = budget.min(OVERLAP_WORLD_BUDGET);
+        let dom = dominant_edge_frame(mesh);
+        let second = self_intersection_pass(mesh, Some(dom), probe);
+        if second.0 != OverlapCheck::Unverified {
+            return second;
+        }
+        return first;
     }
     // World axes first; thin diagonal geometry that defeats axis-aligned boxes gets fast
     // probes in the dominant edge frame and deterministic fallback frames before spending the
@@ -7999,7 +8090,6 @@ pub(crate) fn certify_from_operand(prev: &PolyMesh, prev_certified: bool, res: &
 }
 
 fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64) -> (OverlapCheck, Option<Vec3>) {
-    let mut work: u64 = 0;
     if mesh.faces.len() < 2 {
         return (OverlapCheck::Clear, None);
     }
@@ -8015,55 +8105,161 @@ fn self_intersection_pass(mesh: &PolyMesh, frame: Option<[Vec3; 3]>, budget: u64
     };
     let aabb_eps = SI_AABB_EPS;
 
-    let mut tris: Vec<Tri> = Vec::with_capacity(mesh.faces.len() * 2);
-    let mut tri_v: Vec<[usize; 3]> = Vec::with_capacity(mesh.faces.len() * 2);
-    for fi in 0..mesh.faces.len() {
-        for [a, b, c] in mesh.triangulate_face(fi) {
-            if a == b || b == c || c == a {
-                continue;
-            }
-            if let Some(t) =
-                Tri::from_verts_rel(xf(mesh.verts[a]), xf(mesh.verts[b]), xf(mesh.verts[c]))
-            {
-                tris.push(t);
-                tri_v.push([a, b, c]);
+    // Transform vertices once (24 B/vert) and store only index triples (12 B/tri) instead of
+    // copying 152 B `Tri` structs up front, avoiding the 2 GiB wasm32 single-allocation trap
+    // above ~7M triangles (#817).
+    let nv = mesh.verts.len();
+    let xf_verts: Vec<Vec3> = mesh.verts.iter().map(|&p| xf(p)).collect();
+    let est_tris: usize = mesh
+        .faces
+        .iter()
+        .map(|f| f.verts.len().saturating_sub(2))
+        .sum();
+    let mut tri_v: Vec<[u32; 3]> = Vec::with_capacity(est_tris);
+    let mut cent_keys: Vec<[f32; 3]> = Vec::with_capacity(est_tris);
+
+    let mut push_tri = |a: usize, b: usize, c: usize| {
+        if a == b || b == c || c == a || a >= nv || b >= nv || c >= nv {
+            return;
+        }
+        let (pa, pb, pc) = (xf_verts[a], xf_verts[b], xf_verts[c]);
+        let e1 = pb - pa;
+        let e2 = pc - pa;
+        let max_e2 = e1.len_sq().max(e2.len_sq()).max((pc - pb).len_sq());
+        if !max_e2.is_finite() || max_e2 <= 1e-24 {
+            return;
+        }
+        let n = e1.cross(e2);
+        if n.len_sq() < 1e-20 * max_e2 * max_e2 {
+            return;
+        }
+        tri_v.push([a as u32, b as u32, c as u32]);
+        let s = pa + pb + pc;
+        cent_keys.push([s.x as f32, s.y as f32, s.z as f32]);
+    };
+
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let fv = &f.verts;
+        if fv.len() == 3 {
+            push_tri(fv[0], fv[1], fv[2]);
+        } else if fv.len() > 3 {
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                push_tri(a, b, c);
             }
         }
     }
-    let nt = tris.len();
+
+    let nt = tri_v.len();
     if nt < 2 {
         return (OverlapCheck::Clear, None);
     }
-    let bvh = TriBvh::build(&tris);
-    let mut hits: Vec<u32> = Vec::with_capacity(32);
 
-    for i in 0..nt {
-        let vi = tri_v[i];
-        let ti = &tris[i];
-        bvh.query_aabb(&ti.aabb, aabb_eps, &mut hits);
-        work = work.saturating_add(hits.len() as u64 + 1);
-        if work > budget {
-            return (OverlapCheck::Unverified, None);
-        }
-        for &j_u32 in &hits {
-            let j = j_u32 as usize;
-            if j <= i {
-                continue;
+    let bvh = Bvh4::build(
+        nt,
+        |i| {
+            let [a, b, c] = tri_v[i];
+            let (pa, pb, pc) = (xf_verts[a as usize], xf_verts[b as usize], xf_verts[c as usize]);
+            Aabb {
+                min: pa.min(pb).min(pc),
+                max: pa.max(pb).max(pc),
             }
-            let vj = tri_v[j];
-            if si_pair_overlaps(vi, ti, vj, &tris[j]) {
-                let witness = (mesh.verts[vi[0]]
-                    + mesh.verts[vi[1]]
-                    + mesh.verts[vi[2]]
-                    + mesh.verts[vj[0]]
-                    + mesh.verts[vj[1]]
-                    + mesh.verts[vj[2]])
-                    * (1.0 / 6.0);
-                return (OverlapCheck::Overlap, Some(witness));
+        },
+        |i| {
+            let c = cent_keys[i];
+            Vec3::new(c[0] as f64, c[1] as f64, c[2] as f64)
+        },
+    );
+    drop(cent_keys);
+
+    let mut work: u64 = 0;
+    let mut verdict = OverlapCheck::Clear;
+    let mut witness_out: Option<Vec3> = None;
+
+    // Walk the BVH against itself so every overlapping leaf pair is tested once (#823).
+    bvh.for_each_self_overlap_leaf_pair(aabb_eps, |la, lb, same_leaf| {
+        for (p_idx, &id_a_u32) in la.iter().enumerate() {
+            let q_start = if same_leaf { p_idx + 1 } else { 0 };
+            let id_a = id_a_u32 as usize;
+            let va_u32 = tri_v[id_a];
+            let mut ta_cache: Option<Tri> = None;
+            for &id_b_u32 in &lb[q_start..] {
+                work = work.saturating_add(1);
+                if work > budget {
+                    verdict = OverlapCheck::Unverified;
+                    return false;
+                }
+                let id_b = id_b_u32 as usize;
+                let vb_u32 = tri_v[id_b];
+                if va_u32[0] == vb_u32[0]
+                    || va_u32[0] == vb_u32[1]
+                    || va_u32[0] == vb_u32[2]
+                    || va_u32[1] == vb_u32[0]
+                    || va_u32[1] == vb_u32[1]
+                    || va_u32[1] == vb_u32[2]
+                    || va_u32[2] == vb_u32[0]
+                    || va_u32[2] == vb_u32[1]
+                    || va_u32[2] == vb_u32[2]
+                {
+                    continue;
+                }
+                let ta = match ta_cache {
+                    Some(ref t) => t,
+                    None => {
+                        let Some(t) = Tri::from_verts_rel(
+                            xf_verts[va_u32[0] as usize],
+                            xf_verts[va_u32[1] as usize],
+                            xf_verts[va_u32[2] as usize],
+                        ) else {
+                            break;
+                        };
+                        ta_cache.insert(t)
+                    }
+                };
+                let (pb0, pb1, pb2) = (
+                    xf_verts[vb_u32[0] as usize],
+                    xf_verts[vb_u32[1] as usize],
+                    xf_verts[vb_u32[2] as usize],
+                );
+                let bmin = pb0.min(pb1).min(pb2);
+                let bmax = pb0.max(pb1).max(pb2);
+                if bmax.x + aabb_eps < ta.aabb.min.x
+                    || bmin.x - aabb_eps > ta.aabb.max.x
+                    || bmax.y + aabb_eps < ta.aabb.min.y
+                    || bmin.y - aabb_eps > ta.aabb.max.y
+                    || bmax.z + aabb_eps < ta.aabb.min.z
+                    || bmin.z - aabb_eps > ta.aabb.max.z
+                {
+                    continue;
+                }
+                let Some(tb) = Tri::from_verts_rel(pb0, pb1, pb2) else {
+                    continue;
+                };
+                let va = [va_u32[0] as usize, va_u32[1] as usize, va_u32[2] as usize];
+                let vb = [vb_u32[0] as usize, vb_u32[1] as usize, vb_u32[2] as usize];
+                // Preserve canonical argument order (lower triangle index first) on borderline pairs.
+                let overlaps = if id_a < id_b {
+                    si_pair_overlaps(va, ta, vb, &tb)
+                } else {
+                    si_pair_overlaps(vb, &tb, va, ta)
+                };
+                if overlaps {
+                    let witness = (mesh.verts[va[0]]
+                        + mesh.verts[va[1]]
+                        + mesh.verts[va[2]]
+                        + mesh.verts[vb[0]]
+                        + mesh.verts[vb[1]]
+                        + mesh.verts[vb[2]])
+                        * (1.0 / 6.0);
+                    verdict = OverlapCheck::Overlap;
+                    witness_out = Some(witness);
+                    return false;
+                }
             }
         }
-    }
-    (OverlapCheck::Clear, None)
+        true
+    });
+
+    (verdict, witness_out)
 }
 
 #[cfg(test)]

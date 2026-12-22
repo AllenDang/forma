@@ -2113,3 +2113,233 @@ fn issue_775_extrude2d_rejects_holes_outside_touching_or_overlapping() {
     let inv = MeshInvariants::compute(&valid);
     assert!(inv.watertight && (inv.volume - 14.0).abs() < 1e-6, "{inv:?}");
 }
+
+#[test]
+fn issue_818_invariants_tri_fast_path_matches_general_path() {
+    use sculta_core::primitives::make_box;
+
+    // Adding a disjoint valid quad cube forces the general path while shifting counts by exact constants.
+    let assert_matches_general = |tri_mesh: &PolyMesh, label: &str| {
+        let inv_tri = MeshInvariants::compute(tri_mesh);
+        let mut with_quad = tri_mesh.clone();
+        let mut qbox = make_box(1.0, 1.0, 1.0, 99);
+        qbox.translate(Vec3::new(1000.0, 1000.0, 1000.0));
+        with_quad.append_mesh(&qbox);
+        let inv_gen = MeshInvariants::compute(&with_quad);
+        assert_eq!(inv_tri.edges + 12, inv_gen.edges, "{label}: edges");
+        assert_eq!(inv_tri.boundary_edges, inv_gen.boundary_edges, "{label}: boundary");
+        assert_eq!(inv_tri.non_manifold_edges, inv_gen.non_manifold_edges, "{label}: nm_edges");
+        assert_eq!(inv_tri.non_manifold_verts, inv_gen.non_manifold_verts, "{label}: nm_verts");
+        assert_eq!(inv_tri.consistent_winding, inv_gen.consistent_winding, "{label}: cw");
+        assert_eq!(inv_tri.components + 1, inv_gen.components, "{label}: components");
+        assert_eq!(inv_tri.watertight, inv_gen.watertight, "{label}: watertight");
+    };
+
+    // 1. Closed triangulated box.
+    let mut closed = PolyMesh::new();
+    add_tet(&mut closed, Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z);
+    assert_matches_general(&closed, "closed_tet");
+
+    // 2. Open mesh (missing one face -> 3 boundary edges).
+    let mut open = closed.clone();
+    open.faces.pop();
+    assert_matches_general(&open, "open_tet");
+
+    // 3. Pinched vertex (two tets sharing one corner).
+    let mut pinched = closed.clone();
+    add_tet(
+        &mut pinched,
+        Vec3::ZERO,
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 0.0, -1.0),
+    );
+    pinched.weld_and_clean(1e-9);
+    let p_inv = MeshInvariants::compute(&pinched);
+    assert_eq!(p_inv.non_manifold_verts, 1);
+    assert_eq!(p_inv.boundary_edges, 0);
+    assert_eq!(p_inv.non_manifold_edges, 0);
+    assert!(p_inv.consistent_winding);
+    assert!(!p_inv.watertight);
+    assert_matches_general(&pinched, "pinched_tets");
+
+    // 4. Non-manifold edge (3 triangles sharing one edge).
+    let mut fin = closed.clone();
+    let v_extra = fin.add_vert(Vec3::new(0.5, 0.5, -1.0));
+    fin.add_face(vec![0, 1, v_extra], 0, None);
+    assert_matches_general(&fin, "nm_edge_fin");
+
+    // 5. Flipped face winding on closed shell.
+    let mut flipped = closed.clone();
+    flipped.faces[0].verts.reverse();
+    assert_matches_general(&flipped, "flipped_tet");
+}
+
+#[test]
+fn issue_829_pinched_vertex_skips_bad_edge_diagnosis_with_identical_message() {
+    let mut pinched = PolyMesh::new();
+    add_tet(&mut pinched, Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z);
+    add_tet(
+        &mut pinched,
+        Vec3::ZERO,
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, -1.0, 0.0),
+        Vec3::new(0.0, 0.0, -1.0),
+    );
+    pinched.weld_and_clean(1e-9);
+
+    let mut strict_scene = Scene::new();
+    strict_scene.strict_manifold = true;
+    let err = strict_scene.set_part("p", pinched.clone()).unwrap_err().to_string();
+    assert!(err.contains("NMV=1") && err.contains("B=0") && err.contains("NM=0"), "{err}");
+    assert!(!err.contains("bad edge"), "pinched vertex has no bad edges: {err}");
+
+    let mut loose = Scene::new();
+    loose.strict_manifold = false;
+    loose.set_part("p", pinched).unwrap();
+    let obs = loose.observe(0.0, None);
+    assert!(!obs.ok);
+    let w = obs.warnings.join(" | ");
+    assert!(w.contains("invalid solid") && !w.contains("bad edge"), "{w}");
+}
+
+#[test]
+fn issue_828_817_823_self_intersection_predicates_and_bvh_self_walk_agree() {
+    use sculta_core::boolean::{
+        check_self_intersections_with_witness, face_pairs_self_intersect, SELF_INTERSECTION_BUDGET,
+    };
+    use sculta_core::primitives::make_box;
+
+    // Quad box + triangulated box: clean in both full check and all-pairs check.
+    let qbox = make_box(2.0, 2.0, 2.0, 1);
+    let mut tbox = PolyMesh::new();
+    for &v in &qbox.verts {
+        tbox.add_vert(v);
+    }
+    for fi in 0..qbox.faces.len() {
+        for tri in qbox.triangulate_face(fi) {
+            tbox.add_face(tri.to_vec(), 0, None);
+        }
+    }
+    for (label, m) in [("quad_box", &qbox), ("tri_box", &tbox)] {
+        assert_eq!(check_self_intersections_with_witness(m, SELF_INTERSECTION_BUDGET).0, OverlapCheck::Clear, "{label}");
+        let all_pairs: Vec<(usize, usize)> = (0..m.faces.len())
+            .flat_map(|i| ((i + 1)..m.faces.len()).map(move |j| (i, j)))
+            .collect();
+        assert!(!face_pairs_self_intersect(m, &all_pairs), "{label}");
+    }
+
+    // Two overlapping boxes in one mesh: both full check and listed pairs detect crossing.
+    let mut crossing = make_box(2.0, 2.0, 2.0, 1);
+    let mut other = make_box(2.0, 2.0, 2.0, 2);
+    other.translate(Vec3::new(0.5, 0.5, 0.5));
+    let split = crossing.faces.len();
+    crossing.append_mesh(&other);
+    assert_eq!(
+        check_self_intersections_with_witness(&crossing, SELF_INTERSECTION_BUDGET).0,
+        OverlapCheck::Overlap
+    );
+    let cross_pairs: Vec<(usize, usize)> = (0..split)
+        .flat_map(|i| (split..crossing.faces.len()).map(move |j| (i, j)))
+        .collect();
+    assert!(face_pairs_self_intersect(&crossing, &cross_pairs));
+    let rev_pairs: Vec<(usize, usize)> = cross_pairs.iter().map(|&(a, b)| (b, a)).collect();
+    assert!(face_pairs_self_intersect(&crossing, &rev_pairs));
+
+    // Invalid, self, and out-of-range pairs report false without panicking.
+    assert!(!face_pairs_self_intersect(&crossing, &[(0, 0), (999, 0), (0, 999)]));
+
+    // Subdivided clean mesh (~6k tris) clears cleanly through the zero-Tri-copy BVH self-walk.
+    let dense = sculta_core::ops::subsurf_catmull_clark(&qbox, 4, 2);
+    let (ov, wit) = check_self_intersections_with_witness(&dense, SELF_INTERSECTION_BUDGET);
+    assert_eq!(ov, OverlapCheck::Clear);
+    assert!(wit.is_none());
+}
+
+#[test]
+fn issue_826_827_stl_binary_and_ascii_fast_paths_preserve_weld_and_errors() {
+    use sculta_core::export::write_stl_binary_bytes;
+    use sculta_core::import::read_stl_bytes;
+    use sculta_core::primitives::make_box;
+
+    // 1. Binary STL roundtrip preserves exact vertex count and watertightness.
+    let cube = make_box(2.0, 2.0, 2.0, 1);
+    let bin = write_stl_binary_bytes(&cube).expect("write binary STL");
+    let loaded = read_stl_bytes(&bin).expect("binary STL");
+    let inv = MeshInvariants::compute(&loaded);
+    assert!(inv.watertight && inv.verts == 8 && inv.faces == 12, "{inv:?}");
+
+    // Binary STL with -0.0 and +0.0 welds them to the same vertex.
+    let mut neg_zero_bin = vec![0u8; 84 + 50];
+    neg_zero_bin[80..84].copy_from_slice(&1u32.to_le_bytes());
+    let put_v = |buf: &mut [u8], off: usize, v: [f32; 3]| {
+        for (i, c) in v.into_iter().enumerate() {
+            buf[off + i * 4..off + i * 4 + 4].copy_from_slice(&c.to_le_bytes());
+        }
+    };
+    put_v(&mut neg_zero_bin, 84 + 12, [-0.0, 0.0, 0.0]);
+    put_v(&mut neg_zero_bin, 84 + 24, [1.0, 0.0, 0.0]);
+    put_v(&mut neg_zero_bin, 84 + 36, [0.0, 1.0, 0.0]);
+    let m0 = read_stl_bytes(&neg_zero_bin).expect("-0.0 binary STL");
+    assert_eq!(m0.verts.len(), 3);
+
+    // 2. ASCII STL edge cases: CRLF, tabs, mixed case, Unicode whitespace, vertical tab, no trailing newline.
+    let ascii = "SOLID s\r\n\
+        \tFaCeT normal 0 0 1\r\n\
+        \t  OUTER loop\r\n\
+        \t    VERTEX\t0\u{00A0}0\t0\r\n\
+        \x0b   vertex 1 0 0\r\n\
+        \t    vertex 0 1 0\r\n\
+        \t  ENDLOOP\r\n\
+        \tEndFacet\r\n\
+        facet normal 0 0 1\n\
+          outer loop\n\
+            vertex 1 0 0\n\
+            vertex 1 1 0\n\
+            vertex 0 1 0\n\
+          endloop\n\
+        endfacet\n\
+        endsolid s";
+    let ma = read_stl_bytes(ascii.as_bytes()).expect("exotic ASCII STL");
+    assert_eq!(ma.verts.len(), 4);
+    assert_eq!(ma.faces.len(), 2);
+
+    // Error paths stay intact.
+    assert!(read_stl_bytes(b"solid s\nvertex 0 0 0\nendsolid\n").is_err());
+    assert!(read_stl_bytes(b"solid s\nfacet normal 0 0 1\nvertex 0 0 0\nendsolid\n").is_err());
+    assert!(read_stl_bytes(b"solid s\nfacet normal 0 0 1\nvertex NaN 0 0\nvertex 1 0 0\nvertex 0 1 0\nendfacet\nendsolid\n").is_err());
+    assert!(read_stl_bytes(&[0xff, 0xfe, 0xfd]).is_err());
+}
+
+#[test]
+fn issue_820_indexed_triangles_export_and_glb_roundtrip() {
+    use sculta_core::export::{
+        export_indexed_triangles, write_glb_bytes, write_indexed_triangles_bytes,
+    };
+    use sculta_core::import::read_glb_bytes;
+    use sculta_core::primitives::make_box;
+
+    let mut cube = make_box(2.0, 2.0, 2.0, 1);
+    cube.translate(Vec3::new(1.0e7, 0.0, 0.0));
+
+    let idx = export_indexed_triangles(&cube);
+    assert_eq!(idx.positions.len(), cube.verts.len() * 3);
+    assert_eq!(idx.indices.len(), 12 * 3);
+
+    // Packed exact-size buffer with f64-to-display centering keeps sub-unit precision at 1e7.
+    let bb = cube.aabb();
+    let center = bb.center();
+    let buf = write_indexed_triangles_bytes(&cube, |p| p - center).expect("packed indexed tris");
+    assert_eq!(buf.len(), 8 + cube.verts.len() * 12 + 12 * 12);
+    let nv = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+    let ni = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    assert_eq!((nv, ni), (8, 36));
+    let x0 = f32::from_le_bytes(buf[8..12].try_into().unwrap());
+    assert!((x0.abs() - 1.0).abs() < 1e-6, "centered x={x0}");
+
+    // GLB roundtrip with right-sized GroupBuilder stays intact.
+    let glb = write_glb_bytes(&make_box(2.0, 2.0, 2.0, 1), true).expect("glb");
+    let reloaded = read_glb_bytes(&glb).expect("reload glb");
+    let inv = MeshInvariants::compute(&reloaded);
+    assert!(inv.watertight && (inv.volume - 8.0).abs() < 1e-4, "{inv:?}");
+}
