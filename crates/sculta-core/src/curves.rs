@@ -629,6 +629,9 @@ pub fn eval_pchip_scales(
     if scales.is_empty() {
         return Err(format!("{what}: scales list must not be empty"));
     }
+    if scales.len() > 256 {
+        return Err(format!("{what}: scales list exceeds 256 entries"));
+    }
     if scales.iter().any(|s| !s.is_finite() || *s < 0.0) {
         return Err(format!(
             "{what}: scales must be finite non-negative numbers"

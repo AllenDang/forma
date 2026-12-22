@@ -3399,6 +3399,7 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(false);
+                let has_scale_end = kw.contains_key("scale_end") || kw.contains_key("taper");
                 let scale_end = kw
                     .get("scale_end")
                     .or_else(|| kw.get("taper"))
@@ -3406,6 +3407,11 @@ impl<'a> Parser<'a> {
                     .transpose()?
                     .unwrap_or(1.0);
                 let scales = parse_opt_scales(kw.get("scales"), &ctx)?;
+                if has_scale_end && scales.is_some() {
+                    return Err(format!(
+                        "{ctx}: pass either 'scales' or 'scale_end'/'taper', not both"
+                    ));
+                }
                 let cap = parse_sweep_cap(kw.get("cap"), &ctx)?;
                 if scales.is_some()
                     || cap != sculta_core::curves::SweepCap::Flat
@@ -3586,6 +3592,7 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(false);
+                let has_scale_end = kw.contains_key("scale_end") || kw.contains_key("taper");
                 let scale_end = kw
                     .get("scale_end")
                     .or_else(|| kw.get("taper"))
@@ -3593,6 +3600,11 @@ impl<'a> Parser<'a> {
                     .transpose()?
                     .unwrap_or(1.0);
                 let scales = parse_opt_scales(kw.get("scales"), &ctx)?;
+                if has_scale_end && scales.is_some() {
+                    return Err(format!(
+                        "{ctx}: pass either 'scales' or 'scale_end'/'taper', not both"
+                    ));
+                }
                 let cap = parse_sweep_cap(kw.get("cap"), &ctx)?;
                 let twist_deg = kw
                     .get("twist")

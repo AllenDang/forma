@@ -47,6 +47,25 @@ section(flange, 0.0)
   assert.equal(obs.ok, true);
   assert.ok(obs.text.includes("WT=ok") && obs.text.includes("NM=0"), obs.text);
 
+  // #758: explicit sphere and torus rings= in WASM must stay watertight with exact face/vert counts.
+  {
+    const sphRings = await evalPipe("p = sphere(1, segs=6, rings=4)", { strict: true });
+    assert.equal(sphRings.ok, true, sphRings.text);
+    assert.equal(sphRings.parts.p.watertight, true);
+    assert.equal(sphRings.parts.p.faces, 24);
+    assert.equal(sphRings.parts.p.verts, 20);
+
+    const torRings = await evalPipe("p = torus(2, 0.5, segs=6, rings=4)", { strict: true });
+    assert.equal(torRings.ok, true, torRings.text);
+    assert.equal(torRings.parts.p.watertight, true);
+    assert.equal(torRings.parts.p.faces, 24);
+    assert.equal(torRings.parts.p.verts, 24);
+
+    const torDefault = await evalPipe("p = torus(2, 0.5, segs=6)", { strict: true });
+    assert.equal(torDefault.ok, true, torDefault.text);
+    assert.equal(torDefault.parts.p.faces, 72);
+  }
+
   for (const fmt of ["glb", "step", "3mf", "stl", "obj"]) {
     const bytes = await exportMesh(flangeCode, fmt, { strict: true });
     assert.ok(bytes instanceof Uint8Array && bytes.length > 100, `export ${fmt} non-empty`);

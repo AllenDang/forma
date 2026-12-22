@@ -177,4 +177,36 @@ fn pchip_scales_is_monotone_and_rejects_invalid_inputs() {
     )
     .unwrap_err();
     assert!(err.contains("unknown cap style"), "unexpected cap err: {err}");
+
+    // Issue #770 exact hair-strand repro + mutual exclusion between scales= and scale_end=.
+    let mut s770 = Scene::new();
+    eval_script(
+        &mut s770,
+        Dialect::Pipe,
+        r#"
+strand = sweep([(-0.5,-0.5),(0.5,-0.5),(0.5,0.5),(-0.5,0.5)],
+               [(0,0,0),(1,0,0.3),(2,0,0.4),(3,0,0.3),(4,0,0)],
+               scales=[0.4, 1.6, 1.2, 0.15])
+twisted = sweep([(-0.5,-0.5),(0.5,-0.5),(0.5,0.5),(-0.5,0.5)],
+                [(0,0,0),(1,0,0.3),(2,0,0.4),(3,0,0.3),(4,0,0)],
+                scales=[0.4, 1.6, 1.2, 0.15], twist=45)
+"#,
+    )
+    .expect("#770 strand with scales");
+    for name in ["strand", "twisted"] {
+        let m = s770.get_part(name).unwrap();
+        assert!(MeshInvariants::compute(m).is_valid_solid());
+        assert!(m.signed_volume() > 0.0);
+    }
+    let mut s_both = Scene::new();
+    let err_both = eval_script(
+        &mut s_both,
+        Dialect::Pipe,
+        "p = sweep([(-0.2,-0.2),(0.2,-0.2),(0.2,0.2),(-0.2,0.2)], [(0,0,0),(0,0,2)], scale_end=0.5, scales=[1,0.5])",
+    )
+    .unwrap_err();
+    assert!(
+        err_both.contains("not both"),
+        "expected mutual exclusion error, got: {err_both}"
+    );
 }

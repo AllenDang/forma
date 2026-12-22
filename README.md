@@ -46,6 +46,8 @@ EOF
 
 ### Option 2 — Build Native Rust Binary (~1.7–1.8 MB)
 
+Requires Rust 1.82+ (for `mise` users, run `mise trust && mise install` first):
+
 ```bash
 git clone https://github.com/wrong-nebula/sculta.git
 cd sculta
