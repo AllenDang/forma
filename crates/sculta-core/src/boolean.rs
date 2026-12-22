@@ -1082,7 +1082,7 @@ const ARR_MERGE: f64 = 1e-6;
 /// Distance at which a point counts as lying on a line in the arrangement split.
 const ARR_ON_LINE: f64 = 1e-9;
 /// Most points one triangle's arrangement may hold before the plane splitter takes over.
-const ARR_MAX_POINTS: usize = 192;
+const ARR_MAX_POINTS: usize = 4096;
 
 /// Points that split the edges of `t` longer than `split_len` and touching `near` (the other
 /// operand's bounds) into equal pieces (seam edges of a localized rebuild excepted). They depend only on the edge, from its lexicographically
@@ -1177,17 +1177,23 @@ fn arrangement_segments(
         if hi_t - lo_t <= 1e-12 {
             continue;
         }
-        if hi_t - lo_t <= 0.5 * ARR_MERGE {
-            return false;
-        }
         let lo_p = if alo >= blo { plane_meet_point(&t.v, e, alr) } else { plane_meet_point(&tb.v, d, blr) };
         let hi_p = if ahi <= bhi { plane_meet_point(&t.v, e, ahr) } else { plane_meet_point(&tb.v, d, bhr) };
-        if (hi_p - lo_p).len() <= ARR_MERGE {
-            return false;
+        let seg_len = (hi_p - lo_p).len();
+        if hi_t - lo_t <= 0.5 * ARR_MERGE || seg_len <= ARR_MERGE {
+            // Allow a sub-weld tip only when a long crossing from `tb` barely pokes across `t`'s
+            // boundary edge (one end on `t`'s edge, the other on `tb`'s vertex, both triangles
+            // well larger than `ARR_MERGE`): its boundary endpoint is inserted first in
+            // `arrangement_cdt` and the near-boundary vertex merges onto it cleanly (#763).
+            let one_end_on_t_boundary = (alo >= blo) != (ahi <= bhi);
+            let long_crossing = (bhi - blo) > 10.0 * ARR_MERGE && (ahi - alo) > 10.0 * ARR_MERGE;
+            if !(one_end_on_t_boundary && long_crossing) {
+                return false;
+            }
         }
         segs.push((lo_p, hi_p));
     }
-    true
+    segs.is_empty() || segs.iter().any(|&(p, q)| (q - p).len() > 10.0 * ARR_MERGE)
 }
 
 /// Constrained triangulation of `t` with the segments `segs` and the extra boundary points
@@ -1269,8 +1275,62 @@ fn arrangement_cdt(
     let mut seg_idx: SmallVec<[u32; 64]> = SmallVec::new();
     seg_idx.resize(segs.len() * 2, u32::MAX);
     let merge_sq = ARR_MERGE * ARR_MERGE;
+    let inv_merge = 1.0 / ARR_MERGE;
+    let use_grid = order.len() > 64;
+    let cell_of = |p: Vec3| -> Option<(i64, i64, i64)> {
+        if p.x.abs() < 1e12 && p.y.abs() < 1e12 && p.z.abs() < 1e12 {
+            Some((
+                (p.x * inv_merge).floor() as i64,
+                (p.y * inv_merge).floor() as i64,
+                (p.z * inv_merge).floor() as i64,
+            ))
+        } else {
+            None
+        }
+    };
+    let mut grid: std::collections::HashMap<(i64, i64, i64), SmallVec<[usize; 2]>> = if use_grid {
+        let mut g: std::collections::HashMap<(i64, i64, i64), SmallVec<[usize; 2]>> =
+            std::collections::HashMap::with_capacity(order.len().min(ARR_MAX_POINTS));
+        for (idx, &(v, _)) in ends.iter().enumerate() {
+            if let Some(c) = cell_of(v) {
+                g.entry(c).or_default().push(idx);
+            }
+        }
+        g
+    } else {
+        std::collections::HashMap::new()
+    };
     for &(_, slot, p) in &order {
-        if let Some(&(_, existing_vi)) = ends.iter().find(|&&(e, _)| (e - p).len_sq() <= merge_sq) {
+        let existing = if use_grid {
+            if let Some((cx, cy, cz)) = cell_of(p) {
+                let mut found = None;
+                'cell: for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                                for &ei in bucket {
+                                    let (e, evi) = ends[ei];
+                                    if (e - p).len_sq() <= merge_sq {
+                                        found = Some(evi);
+                                        break 'cell;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                found
+            } else {
+                ends.iter()
+                    .find(|&&(e, _)| (e - p).len_sq() <= merge_sq)
+                    .map(|&(_, vi)| vi)
+            }
+        } else {
+            ends.iter()
+                .find(|&&(e, _)| (e - p).len_sq() <= merge_sq)
+                .map(|&(_, vi)| vi)
+        };
+        if let Some(existing_vi) = existing {
             if slot > 0 {
                 seg_idx[(slot - 1) as usize] = existing_vi;
             }
@@ -1287,7 +1347,13 @@ fn arrangement_cdt(
         } else if vi as usize > scratch.pts3.len() {
             return false;
         }
+        let end_idx = ends.len();
         ends.push((p, vi));
+        if use_grid {
+            if let Some(c) = cell_of(p) {
+                grid.entry(c).or_default().push(end_idx);
+            }
+        }
         if slot > 0 {
             seg_idx[(slot - 1) as usize] = vi;
         }

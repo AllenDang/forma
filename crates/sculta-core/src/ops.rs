@@ -1063,6 +1063,93 @@ fn poly_has_self_intersection_2d(poly: &[(f64, f64)]) -> bool {
     false
 }
 
+/// Split a closed polygon at its proper self-crossings and return the largest resulting simple
+/// loop whose signed area has the same sign as `orient`. Returns `None` if no such loop exists.
+fn largest_simple_loop_2d(poly: &[(f64, f64)], orient: f64) -> Option<Vec<(f64, f64)>> {
+    let mut stack: Vec<Vec<(f64, f64)>> = vec![poly.to_vec()];
+    let mut best: Option<(f64, Vec<(f64, f64)>)> = None;
+    // Every split removes one crossing and both halves are strictly shorter, so this is bounded.
+    let mut guard = 4 * poly.len() + 16;
+    while let Some(p) = stack.pop() {
+        if guard == 0 {
+            return None;
+        }
+        guard -= 1;
+        let n = p.len();
+        if n < 3 {
+            continue;
+        }
+        let mut hit = None;
+        'scan: for i in 0..n {
+            let a = p[i];
+            let b = p[(i + 1) % n];
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 {
+                    continue;
+                }
+                if segs_properly_intersect(a, b, p[j], p[(j + 1) % n]) {
+                    hit = Some((i, j));
+                    break 'scan;
+                }
+            }
+        }
+        match hit {
+            None => {
+                let area = poly_area_2d(&p);
+                if area * orient > 1e-12 && best.as_ref().is_none_or(|(ba, _)| area.abs() > *ba) {
+                    best = Some((area.abs(), p));
+                }
+            }
+            Some((i, j)) => {
+                let (a, b) = (p[i], p[(i + 1) % n]);
+                let (c, d) = (p[j], p[(j + 1) % n]);
+                let r = (b.0 - a.0, b.1 - a.1);
+                let s = (d.0 - c.0, d.1 - c.1);
+                let den = r.0 * s.1 - r.1 * s.0;
+                if den.abs() < 1e-300 {
+                    return None;
+                }
+                let t = ((c.0 - a.0) * s.1 - (c.1 - a.1) * s.0) / den;
+                let x = (a.0 + t * r.0, a.1 + t * r.1);
+                let mut l1 = Vec::with_capacity(j - i + 1);
+                l1.push(x);
+                l1.extend_from_slice(&p[i + 1..=j]);
+                let mut l2 = Vec::with_capacity(n - (j - i) + 1);
+                l2.push(x);
+                l2.extend_from_slice(&p[j + 1..]);
+                l2.extend_from_slice(&p[..=i]);
+                stack.push(l1);
+                stack.push(l2);
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// True when every vertex of `offset` lies at least `|dist|` (minus a small tolerance) from every
+/// edge of the source polygon `src`, i.e. the offset loop never cuts a wall thinner than `|dist|`.
+fn offset_loop_clears_boundary_2d(offset: &[(f64, f64)], src: &[(f64, f64)], dist: f64) -> bool {
+    let n = src.len();
+    let min_d = dist.abs() - 1e-7 * dist.abs().max(1e-9);
+    let min_d2 = min_d.max(0.0) * min_d.max(0.0);
+    offset.iter().all(|&p| {
+        (0..n).all(|i| {
+            let a = src[i];
+            let b = src[(i + 1) % n];
+            let ab = (b.0 - a.0, b.1 - a.1);
+            let len_sq = ab.0 * ab.0 + ab.1 * ab.1;
+            let t = if len_sq < 1e-24 {
+                0.0
+            } else {
+                (((p.0 - a.0) * ab.0 + (p.1 - a.1) * ab.1) / len_sq).clamp(0.0, 1.0)
+            };
+            let dx = a.0 + t * ab.0 - p.0;
+            let dy = a.1 + t * ab.1 - p.1;
+            dx * dx + dy * dy >= min_d2
+        })
+    })
+}
+
 fn loops_disjoint_and_contained(outer: &[(f64, f64)], hole: &[(f64, f64)]) -> bool {
     if hole.is_empty() || outer.len() < 3 {
         return false;
@@ -1287,11 +1374,23 @@ fn offset_polygon_2d(pts: &[(f64, f64)], dist: f64) -> Option<Vec<(f64, f64)>> {
             return None;
         }
         let new_area = poly_area_2d(&simp);
-        if (orig_area > 0.0 && new_area <= 1e-12) || (orig_area < 0.0 && new_area >= -1e-12) {
+        let area_flipped =
+            (orig_area > 0.0 && new_area <= 1e-12) || (orig_area < 0.0 && new_area >= -1e-12);
+        let self_crossing = poly_has_self_intersection_2d(&simp);
+        if area_flipped && !self_crossing {
             return None;
         }
-        if poly_has_self_intersection_2d(&simp) {
-            return None;
+        if self_crossing {
+            // Non-adjacent offset fronts can cross without any single edge inverting, e.g. a
+            // gear tooth whose neck is narrower than `2 * dist` while its flank above is wider
+            // (#767). Split the bow-tie at its crossings, keep the main loop, and leave the
+            // pinched-off tooth stubs solid after checking minimum wall clearance.
+            let main = largest_simple_loop_2d(&simp, orig_area)?;
+            let main = simplify_collinear_2d(&main, 1e-7);
+            if main.len() < 3 || !offset_loop_clears_boundary_2d(&main, pts, dist) {
+                return None;
+            }
+            return Some(main);
         }
         return Some(simp);
     }
@@ -3113,20 +3212,95 @@ pub fn subsurf_catmull_clark_creased(
     crease_deg: Option<f64>,
     op_id: u32,
 ) -> PolyMesh {
+    subsurf_catmull_clark_with_seam_creases(mesh, levels, crease_deg, false, op_id)
+}
+
+/// Like [`subsurf_catmull_clark_creased`], optionally also creasing concave / cross-surface
+/// boolean seam edges (`>= 20°`) when `crease_seams` is true (`subsurf(..., crease=true)` in #764).
+pub fn subsurf_catmull_clark_with_seam_creases(
+    mesh: &PolyMesh,
+    levels: usize,
+    crease_deg: Option<f64>,
+    crease_seams: bool,
+    op_id: u32,
+) -> PolyMesh {
     let cos_thresh = crease_deg.map(|d| d.to_radians().cos());
     let mut curr = mesh.clone();
     for _ in 0..levels.min(4) {
-        curr = catmull_clark_step(&curr, cos_thresh, op_id);
+        curr = catmull_clark_step(&curr, cos_thresh, crease_seams, op_id);
     }
     curr
 }
 
+/// Count manifold edges whose adjacent face normals differ by more than `deg` degrees, split into
+/// `(convex_count, concave_count)` using exact directed half-edge orientation (#764).
+pub fn count_sharp_dihedral_edges(mesh: &PolyMesh, deg: f64) -> (usize, usize) {
+    let n_faces = mesh.faces.len();
+    if n_faces < 2 {
+        return (0, 0);
+    }
+    let cos_thresh = deg.to_radians().cos();
+    let face_normals: Vec<Vec3> = (0..n_faces).map(|fi| mesh.face_normal(fi)).collect();
+    // (key=(lo<<32)|hi, fi, directed_lo_to_hi)
+    let mut half_edges: Vec<(u64, u32, bool)> = Vec::with_capacity(n_faces * 4);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let k = f.verts.len();
+        for i in 0..k {
+            let a = f.verts[i];
+            let b = f.verts[(i + 1) % k];
+            if a != b {
+                let (u, v, fwd) = if a < b { (a, b, true) } else { (b, a, false) };
+                half_edges.push((((u as u64) << 32) | (v as u64), fi as u32, fwd));
+            }
+        }
+    }
+    half_edges.sort_unstable_by_key(|&(k, _, _)| k);
+    let mut convex = 0usize;
+    let mut concave = 0usize;
+    let mut i = 0usize;
+    while i < half_edges.len() {
+        let key = half_edges[i].0;
+        let mut j = i + 1;
+        while j < half_edges.len() && half_edges[j].0 == key {
+            j += 1;
+        }
+        if j - i == 2 {
+            let f0 = half_edges[i].1 as usize;
+            let f1 = half_edges[i + 1].1 as usize;
+            let n0 = face_normals[f0];
+            let n1 = face_normals[f1];
+            if n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh {
+                let u = (key >> 32) as usize;
+                let v = (key & 0xFFFF_FFFF) as usize;
+                let e = if half_edges[i].2 {
+                    mesh.verts[v] - mesh.verts[u]
+                } else {
+                    mesh.verts[u] - mesh.verts[v]
+                };
+                if n0.cross(n1).dot(e) < 0.0 {
+                    concave += 1;
+                } else {
+                    convex += 1;
+                }
+            }
+        }
+        i = j;
+    }
+    (convex, concave)
+}
+
 /// Zero-HashMap, sort-based Catmull-Clark subdivision step (with optional sharp-crease preservation).
-fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> PolyMesh {
+fn catmull_clark_step(
+    mesh: &PolyMesh,
+    crease_cos: Option<f64>,
+    crease_seams: bool,
+    op_id: u32,
+) -> PolyMesh {
     let n_verts = mesh.verts.len();
     let n_faces = mesh.faces.len();
+    let seam_cos = 20.0_f64.to_radians().cos();
 
-    let face_normals: Vec<Vec3> = if crease_cos.is_some() {
+    let face_normals: Vec<Vec3> = if crease_cos.is_some() || crease_seams {
         (0..n_faces).map(|fi| mesh.face_normal(fi)).collect()
     } else {
         Vec::new()
@@ -3196,7 +3370,18 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
             if let Some(ct) = crease_cos {
                 let f0 = half_edges[i].1 as usize;
                 let f1 = half_edges[i + 1].1 as usize;
-                face_normals[f0].dot(face_normals[f1]) < ct
+                let dot = face_normals[f0].dot(face_normals[f1]);
+                if dot < ct {
+                    true
+                } else if crease_seams && dot < seam_cos {
+                    let df = face_pts[f1] - face_pts[f0];
+                    let is_concave = df.dot(face_normals[f0]) > 1e-6 * df.len();
+                    let cross_surface = mesh.faces[f0].surface != mesh.faces[f1].surface
+                        || mesh.faces[f0].tags != mesh.faces[f1].tags;
+                    is_concave || cross_surface
+                } else {
+                    false
+                }
             } else {
                 false
             }
