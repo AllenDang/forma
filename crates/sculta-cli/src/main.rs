@@ -480,7 +480,7 @@ fn main() {
                     .map(collect_parts),
                 "obj" => std::fs::read(&path)
                     .map_err(|e| format!("read {}: {e}", path.display()))
-                    .and_then(|bytes| sculta_core::import::read_obj_parts(&bytes))
+                    .and_then(|bytes| sculta_core::import::read_obj_parts_with_opts(&bytes, yup))
                     .map(collect_parts),
                 _ => scene
                     .load_asset_mesh_with_opts(&path_str, yup)

@@ -1376,12 +1376,24 @@ impl Scene {
                 crate::export::write_dxf_mesh_bytes(&refs).map_err(SceneError::OpFailed)
             }
             "step" | "stp" => {
-                let meshes = self.collect_scene_meshes()?;
-                let refs: Vec<(&str, &PolyMesh)> = meshes
-                    .iter()
-                    .map(|(n, m)| (n.as_str(), m.as_ref()))
+                if self.parts.is_empty() && self.instances.is_empty() {
+                    return Err(SceneError::EmptyScene);
+                }
+                let nodes: Vec<(String, Option<String>, std::borrow::Cow<'_, PolyMesh>)> = self
+                    .placed_nodes()
+                    .map(|node| {
+                        (
+                            node.name.to_owned(),
+                            node.group.map(str::to_owned),
+                            node.world_mesh(),
+                        )
+                    })
                     .collect();
-                crate::export::write_scene_step_bytes_with_unit(&refs, self.unit)
+                let refs: Vec<(&str, Option<&str>, &PolyMesh)> = nodes
+                    .iter()
+                    .map(|(n, g, m)| (n.as_str(), g.as_deref(), m.as_ref()))
+                    .collect();
+                crate::export::write_grouped_scene_step_bytes_with_unit(&refs, self.unit)
                     .map_err(SceneError::OpFailed)
             }
             "png" => self.render_preview_scene_bytes(512),

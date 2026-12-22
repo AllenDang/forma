@@ -2182,10 +2182,18 @@ fn write_named_glb(
 }
 
 pub fn write_obj_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(mesh.verts.len() * 32 + mesh.faces.len() * 20);
+    write_obj_bytes_with_yup(mesh, false)
+}
+
+/// Export a single mesh to Wavefront `.obj` bytes with an explicit up-axis convention
+/// (`yup = false` writes Z-up with `# up: Z`; `yup = true` converts `(x,y,z) -> (x,z,-y)` with `# up: Y`).
+pub fn write_obj_bytes_with_yup(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(mesh.verts.len() * 32 + mesh.faces.len() * 20 + 64);
     writeln!(out, "# Exported by sculta-core 0.4").map_err(|e| e.to_string())?;
+    writeln!(out, "# up: {}", if yup { "Y" } else { "Z" }).map_err(|e| e.to_string())?;
     for v in &mesh.verts {
-        writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
+        let (x, y, z) = if yup { (v.x, v.z, -v.y) } else { (v.x, v.y, v.z) };
+        writeln!(out, "v {x:.6} {y:.6} {z:.6}").map_err(|e| e.to_string())?;
     }
     for face in &mesh.faces {
         write!(out, "f").map_err(|e| e.to_string())?;
@@ -2199,6 +2207,14 @@ pub fn write_obj_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
 
 /// Export a multi-object named scene to Wavefront `.obj` bytes with `o <name>` object groups.
 pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, String> {
+    write_scene_obj_bytes_with_yup(parts, false)
+}
+
+/// Export a multi-object named scene to Wavefront `.obj` bytes with an explicit up-axis convention.
+pub fn write_scene_obj_bytes_with_yup(
+    parts: &[(&str, &PolyMesh)],
+    yup: bool,
+) -> Result<Vec<u8>, String> {
     if parts.is_empty() {
         return Err("cannot export empty scene to OBJ".into());
     }
@@ -2207,9 +2223,10 @@ pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, Str
     if total_v == 0 || total_f == 0 {
         return Err("scene had no non-empty meshes to export".into());
     }
-    let mut out = Vec::with_capacity(total_v * 32 + total_f * 20 + parts.len() * 24);
+    let mut out = Vec::with_capacity(total_v * 32 + total_f * 20 + parts.len() * 24 + 64);
     writeln!(out, "# Exported by sculta-core 0.4 (multi-object scene)")
         .map_err(|e| e.to_string())?;
+    writeln!(out, "# up: {}", if yup { "Y" } else { "Z" }).map_err(|e| e.to_string())?;
     let mut v_offset = 0usize;
     for &(name, mesh) in parts {
         if mesh.verts.is_empty() || mesh.faces.is_empty() {
@@ -2230,7 +2247,8 @@ pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, Str
         )
         .map_err(|e| e.to_string())?;
         for v in &mesh.verts {
-            writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
+            let (x, y, z) = if yup { (v.x, v.z, -v.y) } else { (v.x, v.y, v.z) };
+            writeln!(out, "v {x:.6} {y:.6} {z:.6}").map_err(|e| e.to_string())?;
         }
         for face in &mesh.faces {
             write!(out, "f").map_err(|e| e.to_string())?;
@@ -2620,10 +2638,11 @@ fn append_step_solids(
         let saved_id = *next_id;
         let mut lifted = Vec::with_capacity(shells.len());
         let mut all_ok = true;
-        for sh in &shells {
+        for (idx, sh) in shells.iter().enumerate() {
             let sub = extract_shell_submesh(mesh, &sh.faces);
+            let shell_name = format!("{solid_name}_{idx}");
             if let Some(info) =
-                crate::step_brep::append_analytic_step_solid(&sub, solid_name, s, next_id)
+                crate::step_brep::append_analytic_step_solid(&sub, &shell_name, s, next_id)
             {
                 lifted.push(info);
             } else {
@@ -2842,19 +2861,29 @@ fn append_step_solids(
         voids[owner].push(format!("#{id}"));
         void_mats[owner].extend_from_slice(&shell_face_mats[i]);
     }
-    let name = step_escape_str(solid_name);
+    let pos_count = shells.iter().filter(|sh| sh.volume > 0.0).count();
+    let mut pos_idx = 0usize;
     let mut solids = Vec::new();
     for (i, shell) in shells.iter().enumerate().filter(|(_, sh)| sh.volume >= 0.0) {
         if shell.volume == 0.0 {
             return Err(format!("zero-volume STEP shell in '{solid_name}'"));
         }
+        let solid_label = if pos_count > 1 {
+            let label = step_escape_str(&format!("{solid_name}_{pos_idx}"));
+            pos_idx += 1;
+            label
+        } else {
+            step_escape_str(solid_name)
+        };
         let id = alloc();
         let outer = shell_ids[i];
         if voids[i].is_empty() {
-            s.push_str(&format!("#{id}=MANIFOLD_SOLID_BREP('{name}',#{outer});\n"));
+            s.push_str(&format!(
+                "#{id}=MANIFOLD_SOLID_BREP('{solid_label}',#{outer});\n"
+            ));
         } else {
             s.push_str(&format!(
-                "#{id}=BREP_WITH_VOIDS('{name}',#{outer},({}));\n",
+                "#{id}=BREP_WITH_VOIDS('{solid_label}',#{outer},({}));\n",
                 voids[i].join(",")
             ));
         }
@@ -2984,17 +3013,31 @@ pub fn write_scene_step_bytes_with_unit(
     parts: &[(&str, &PolyMesh)],
     unit: Unit,
 ) -> Result<Vec<u8>, String> {
-    let non_empty: Vec<(&str, &PolyMesh)> = parts
+    let grouped: Vec<(&str, Option<&str>, &PolyMesh)> =
+        parts.iter().map(|&(n, m)| (n, None, m)).collect();
+    write_grouped_scene_step_bytes_with_unit(&grouped, unit)
+}
+
+/// Export a multi-part scene to STEP AP214 preserving nested `group("a/b")` sub-assemblies as
+/// intermediate `PRODUCT` + `NEXT_ASSEMBLY_USAGE_OCCURRENCE` nodes.
+pub fn write_grouped_scene_step_bytes_with_unit(
+    parts: &[(&str, Option<&str>, &PolyMesh)],
+    unit: Unit,
+) -> Result<Vec<u8>, String> {
+    let non_empty: Vec<(&str, Option<&str>, &PolyMesh)> = parts
         .iter()
         .copied()
-        .filter(|(_, m)| !m.verts.is_empty() && !m.faces.is_empty())
+        .filter(|(_, _, m)| !m.verts.is_empty() && !m.faces.is_empty())
         .collect();
     if non_empty.is_empty() {
         return Err("cannot export empty scene to STEP".into());
     }
-    let est_v: usize = non_empty.iter().map(|(_, m)| m.verts.len()).sum();
-    let est_f: usize = non_empty.iter().map(|(_, m)| m.faces.len()).sum();
-    let is_assembly = non_empty.len() > 1;
+    let est_v: usize = non_empty.iter().map(|(_, _, m)| m.verts.len()).sum();
+    let est_f: usize = non_empty.iter().map(|(_, _, m)| m.faces.len()).sum();
+    let has_groups = non_empty.iter().any(|(_, g, _)| {
+        g.is_some_and(|p| p.split('/').any(|seg| !seg.trim().is_empty()))
+    });
+    let is_assembly = non_empty.len() > 1 || has_groups;
     let rep_name = if is_assembly {
         "sculta_scene"
     } else {
@@ -3028,12 +3071,12 @@ pub fn write_scene_step_bytes_with_unit(
     ));
 
     let mut next_id = 20usize;
-    let mut emitted: Vec<(&str, Vec<crate::step_brep::StepSolidInfo>, &PolyMesh)> =
+    let mut emitted: Vec<(&str, Option<&str>, Vec<crate::step_brep::StepSolidInfo>, &PolyMesh)> =
         Vec::with_capacity(non_empty.len());
-    for &(name, mesh) in &non_empty {
+    for &(name, group, mesh) in &non_empty {
         let infos = append_step_solids(mesh, name, &mut s, &mut next_id)?;
         if !infos.is_empty() {
-            emitted.push((name, infos, mesh));
+            emitted.push((name, group, infos, mesh));
         }
     }
     if emitted.is_empty() {
@@ -3046,12 +3089,12 @@ pub fn write_scene_step_bytes_with_unit(
         id
     };
 
-    if emitted.len() == 1 {
+    if emitted.len() == 1 && !has_groups {
         let rep_id = alloc();
         let sdr_id = alloc();
         let prpc_id = alloc();
         let item_refs: Vec<String> = emitted[0]
-            .1
+            .2
             .iter()
             .map(|info| format!("#{}", info.msb_id))
             .collect();
@@ -3066,7 +3109,7 @@ pub fn write_scene_step_bytes_with_unit(
             "#{prpc_id}=PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#4));\n"
         ));
     } else {
-        // Multi-part AP214 assembly hierarchy with per-part PRODUCT + NEXT_ASSEMBLY_USAGE_OCCURRENCE.
+        // Multi-part AP214 assembly hierarchy preserving nested `group("a/b")` sub-assemblies.
         let orig_cp = alloc();
         let dir_z = alloc();
         let dir_x = alloc();
@@ -3093,7 +3136,85 @@ pub fn write_scene_step_bytes_with_unit(
         ));
 
         let mut all_prod_ids = vec![4usize];
-        for (part_name, infos, _) in &emitted {
+        // Maps normalized group path (e.g. "asm", "asm/main") -> (pd_id, rep_id, ax_id).
+        let mut group_nodes: std::collections::BTreeMap<String, (usize, usize, usize)> =
+            std::collections::BTreeMap::new();
+
+        for (part_name, group_opt, infos, _) in &emitted {
+            let mut parent_pd = 7usize;
+            let mut parent_rep = root_rep;
+            let mut parent_ax = root_ax;
+
+            if let Some(group_path) = group_opt {
+                let mut prefix = String::new();
+                for seg in group_path.split('/').map(str::trim).filter(|seg| !seg.is_empty()) {
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(seg);
+                    if let Some(&(g_pd, g_rep, g_ax)) = group_nodes.get(&prefix) {
+                        parent_pd = g_pd;
+                        parent_rep = g_rep;
+                        parent_ax = g_ax;
+                    } else {
+                        let g_esc = step_escape_str(seg);
+                        let g_prod = alloc();
+                        let g_pdf = alloc();
+                        let g_pd = alloc();
+                        let g_pds = alloc();
+                        let g_ax = alloc();
+                        let g_rep = alloc();
+                        let g_sdr = alloc();
+                        let g_idt = alloc();
+                        let g_srr = alloc();
+                        let g_nauo = alloc();
+                        let g_npds = alloc();
+                        let g_cdsr = alloc();
+                        all_prod_ids.push(g_prod);
+                        s.push_str(&format!(
+                            "#{g_prod}=PRODUCT('{g_esc}','{g_esc}','',(#3));\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_pdf}=PRODUCT_DEFINITION_FORMATION('','',#{g_prod});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_pd}=PRODUCT_DEFINITION('design','',#{g_pdf},#6);\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_pds}=PRODUCT_DEFINITION_SHAPE('','',#{g_pd});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_ax}=AXIS2_PLACEMENT_3D('{g_esc}',#{orig_cp},#{dir_z},#{dir_x});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_rep}=SHAPE_REPRESENTATION('{g_esc}',(#{g_ax}),#13);\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_sdr}=SHAPE_DEFINITION_REPRESENTATION(#{g_pds},#{g_rep});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_idt}=ITEM_DEFINED_TRANSFORMATION('','',#{parent_ax},#{g_ax});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_srr}=(REPRESENTATION_RELATIONSHIP('','',#{g_rep},#{parent_rep})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{g_idt})SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_nauo}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{g_esc}','{g_esc}','',#{parent_pd},#{g_pd},$);\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_npds}=PRODUCT_DEFINITION_SHAPE('','',#{g_nauo});\n"
+                        ));
+                        s.push_str(&format!(
+                            "#{g_cdsr}=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{g_srr},#{g_npds});\n"
+                        ));
+                        group_nodes.insert(prefix.clone(), (g_pd, g_rep, g_ax));
+                        parent_pd = g_pd;
+                        parent_rep = g_rep;
+                        parent_ax = g_ax;
+                    }
+                }
+            }
+
             let esc = step_escape_str(part_name);
             let p_id = alloc();
             let pdf_id = alloc();
@@ -3134,13 +3255,13 @@ pub fn write_scene_step_bytes_with_unit(
                 "#{p_sdr}=SHAPE_DEFINITION_REPRESENTATION(#{pds_id},#{p_rep});\n"
             ));
             s.push_str(&format!(
-                "#{idt_id}=ITEM_DEFINED_TRANSFORMATION('','',#{root_ax},#{p_ax});\n"
+                "#{idt_id}=ITEM_DEFINED_TRANSFORMATION('','',#{parent_ax},#{p_ax});\n"
             ));
             s.push_str(&format!(
-                "#{srr_id}=(REPRESENTATION_RELATIONSHIP('','',#{p_rep},#{root_rep})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{idt_id})SHAPE_REPRESENTATION_RELATIONSHIP());\n"
+                "#{srr_id}=(REPRESENTATION_RELATIONSHIP('','',#{p_rep},#{parent_rep})REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{idt_id})SHAPE_REPRESENTATION_RELATIONSHIP());\n"
             ));
             s.push_str(&format!(
-                "#{nauo_id}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{esc}','{esc}','',#7,#{pd_id},$);\n"
+                "#{nauo_id}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{esc}','{esc}','',#{parent_pd},#{pd_id},$);\n"
             ));
             s.push_str(&format!(
                 "#{npds_id}=PRODUCT_DEFINITION_SHAPE('','',#{nauo_id});\n"
@@ -3159,7 +3280,7 @@ pub fn write_scene_step_bytes_with_unit(
 
     let style_inputs: Vec<(crate::step_brep::StepSolidInfo, &PolyMesh)> = emitted
         .into_iter()
-        .flat_map(|(_, infos, mesh)| infos.into_iter().map(move |info| (info, mesh)))
+        .flat_map(|(_, _, infos, mesh)| infos.into_iter().map(move |info| (info, mesh)))
         .collect();
     emit_step_presentation_styles(&style_inputs, &mut s, &mut next_id);
 

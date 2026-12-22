@@ -50,12 +50,45 @@ fn exact_position_key(v: Vec3) -> (u64, u64, u64) {
     (bits(v.x), bits(v.y), bits(v.z))
 }
 
+/// Detect an explicit `# up: Y` or `# up: Z` comment directive in Wavefront OBJ text.
+pub(crate) fn detect_obj_yup_header(text: &str) -> Option<bool> {
+    for line in text.lines().take(32) {
+        let trimmed = line.trim();
+        let Some(comment) = trimmed.strip_prefix('#') else {
+            if !trimmed.is_empty() {
+                break;
+            }
+            continue;
+        };
+        let lower = comment.trim().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("up:") {
+            match rest.trim() {
+                "y" | "+y" | "y-up" | "yup" => return Some(true),
+                "z" | "+z" | "z-up" | "zup" => return Some(false),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Import a Wavefront `.obj` mesh from bytes (supports `v`, `f`, `v/vt/vn`, negative indices, n-gons).
 pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
+    read_obj_bytes_with_opts(bytes, None)
+}
+
+/// Import a Wavefront `.obj` mesh from bytes with an optional `yup` axis override.
+///
+/// Defaults to Z-up (`false`) unless `# up: Y` appears in the header comments or `yup = Some(true)`.
+/// When Y-up conversion is active, coordinates are mapped `(x, y, z) -> (x, -z, y)` to match GLB import.
+pub fn read_obj_bytes_with_opts(bytes: &[u8], yup: Option<bool>) -> Result<PolyMesh, String> {
     if bytes.len() > MAX_IMPORT_BYTES {
         return Err(format!("OBJ exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
     }
     let text = std::str::from_utf8(bytes).map_err(|e| format!("OBJ invalid UTF-8: {e}"))?;
+    let convert_yup = yup
+        .or_else(|| detect_obj_yup_header(text))
+        .unwrap_or(false);
     let mut raw_verts: Vec<Vec3> = Vec::new();
     let mut mesh = PolyMesh::new();
     let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
@@ -98,7 +131,12 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 return Err("OBJ contains non-finite vertex coordinate".into());
             }
-            raw_verts.push(Vec3::new(x, y, z));
+            let p = if convert_yup {
+                Vec3::new(x, -z, y)
+            } else {
+                Vec3::new(x, y, z)
+            };
+            raw_verts.push(p);
         } else if tag == "f" {
             if face_count >= MAX_IMPORT_FACES {
                 return Err(format!("OBJ exceeds max face budget ({MAX_IMPORT_FACES})"));
@@ -2721,7 +2759,8 @@ pub fn read_gltf_parts_with_groups_file(
 
 pub use crate::formats::{
     read_3mf_bytes, read_3mf_parts, read_amf_bytes, read_amf_parts, read_dae_bytes, read_dae_parts,
-    read_dxf_extruded, read_fbx_bytes, read_fbx_parts, read_obj_parts, read_off_bytes,
+    read_dxf_extruded, read_fbx_bytes, read_fbx_parts, read_obj_parts, read_obj_parts_with_opts,
+    read_off_bytes,
     read_ply_bytes, read_svg_extruded, read_usda_bytes, read_usda_parts, read_usdz_bytes,
     read_usdz_parts, read_vox_bytes, read_vox_parts, read_wrl_bytes, read_wrl_parts,
     read_x3d_bytes, read_x3d_parts,
@@ -2738,7 +2777,7 @@ pub fn import_mesh_bytes_with_opts(
     match ext.trim_start_matches('.').to_lowercase().as_str() {
         "glb" => read_glb_bytes_with_opts(bytes, yup),
         "gltf" => read_gltf_bytes_with_opts(bytes, yup),
-        "obj" => read_obj_bytes(bytes),
+        "obj" => read_obj_bytes_with_opts(bytes, yup),
         "stl" => read_stl_bytes(bytes),
         "3mf" => read_3mf_bytes(bytes),
         "ply" => read_ply_bytes(bytes),
