@@ -388,6 +388,71 @@ pub(crate) fn triangulate_polygon_with_holes_2d(
     ear_clip_2d(&stitched_pts, &stitched_idx)
 }
 
+fn seg_dist2_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (ex, ey) = (a.0 + t * dx - p.0, a.1 + t * dy - p.1);
+    ex * ex + ey * ey
+}
+
+fn segs_touch_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64), eps2: f64) -> bool {
+    let (d1, d2) = (cross2d(c, d, a), cross2d(c, d, b));
+    let (d3, d4) = (cross2d(a, b, c), cross2d(a, b, d));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
+        return true;
+    }
+    seg_dist2_2d(a, c, d) <= eps2
+        || seg_dist2_2d(b, c, d) <= eps2
+        || seg_dist2_2d(c, a, b) <= eps2
+        || seg_dist2_2d(d, a, b) <= eps2
+}
+
+fn loops_touch_2d(p: &[(f64, f64)], q: &[(f64, f64)], eps2: f64) -> bool {
+    (0..p.len()).any(|i| {
+        let (a, b) = (p[i], p[(i + 1) % p.len()]);
+        (0..q.len()).any(|j| segs_touch_2d(a, b, q[j], q[(j + 1) % q.len()], eps2))
+    })
+}
+
+/// Holes must lie strictly inside the outline and must not touch or overlap each other (#775).
+fn check_holes_disjoint(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>]) -> Result<(), String> {
+    if holes.is_empty() {
+        return Ok(());
+    }
+    let (mut lo, mut hi) = (
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for &(x, y) in outer {
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
+    }
+    let eps = 1e-9 * (hi.0 - lo.0).max(hi.1 - lo.1).max(1.0);
+    let eps2 = eps * eps;
+    for (i, h) in holes.iter().enumerate() {
+        if loops_touch_2d(outer, h, eps2) || !pt_in_poly_2d(h[0], outer) {
+            return Err(format!(
+                "extrude2d hole {i} must lie strictly inside the outline (it touches or crosses it, or lies outside)"
+            ));
+        }
+        for (j, g) in holes.iter().enumerate().take(i) {
+            if loops_touch_2d(g, h, eps2) || pt_in_poly_2d(h[0], g) || pt_in_poly_2d(g[0], h) {
+                return Err(format!(
+                    "extrude2d holes {j} and {i} overlap or touch; merge them into one hole"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Extrude a 2D polygon with arbitrary inner holes along Z in `[z0, z1]` into a 100% watertight solid!
 /// Uses mutual-visibility hole bridging (sorted by rightmost hole vertex) + ear-clipping triangulation.
 pub fn make_extrude_2d_with_holes(
@@ -424,6 +489,7 @@ pub fn make_extrude_2d_with_holes(
         }
         holes.push(hv);
     }
+    check_holes_disjoint(&outer, &holes)?;
 
     // Add all bottom and top vertices directly to PolyMesh
     let mut m = PolyMesh::new();

@@ -697,6 +697,48 @@ fn warn_if_clamped(
     }
 }
 
+fn warn_if_outside_range(
+    scene: &mut Scene,
+    ctx: &str,
+    param: &str,
+    values: &[f32],
+    lo: f32,
+    hi: f32,
+    hint: &str,
+) {
+    if values.iter().all(|&v| v >= lo && v <= hi) {
+        return;
+    }
+    let show = |vs: &[f32]| vs.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(", ");
+    let clamped: Vec<f32> = values.iter().map(|&v| v.clamp(lo, hi)).collect();
+    let (requested, clamped_str) = if values.len() == 1 {
+        (show(values), show(&clamped))
+    } else {
+        (format!("({})", show(values)), format!("({})", show(&clamped)))
+    };
+    let range_desc = if hi.is_infinite() {
+        format!("must be >= {lo}")
+    } else {
+        format!("supported range {lo}..{hi}")
+    };
+    scene.push_warning(format!(
+        "{ctx}: {param}={requested} clamped to {clamped_str} ({range_desc}{hint})"
+    ));
+}
+
+fn warn_if_outside_unit(scene: &mut Scene, ctx: &str, param: &str, values: &[f32]) {
+    let hint = match param {
+        "color" | "low" | "high" | "shadow" if values.iter().any(|&v| v > 1.0) => {
+            "; divide 0-255 values by 255"
+        }
+        "emissive" if values.iter().any(|&v| v > 1.0) => {
+            "; use emissive_strength= for a brighter glow"
+        }
+        _ => "",
+    };
+    warn_if_outside_range(scene, ctx, param, values, 0.0, 1.0, hint);
+}
+
 /// Maximum number of positional arguments each function accepts.
 fn max_call_positional(name: &str) -> Option<usize> {
     Some(match name {
@@ -1624,6 +1666,17 @@ impl<'a> Parser<'a> {
                             self.scene.set_scalar(name.clone(), n);
                         }
                         Val::Num(n)
+                    }
+                    Val::List(items) if !name.starts_with('_') && items.iter().any(Val::contains_mesh) => {
+                        let existing = if self.scene.get_part(&name).is_ok() {
+                            format!("; the earlier part '{name}' is still in the scene and will be exported")
+                        } else {
+                            String::new()
+                        };
+                        self.scene.push_warning(format!(
+                            "line {stmt_line}: '{name}' holds a list of meshes, which is not a scene part and is not exported; use '{name} = union([...])' for one part, or name it '_{name}' if it is a helper{existing}"
+                        ));
+                        Val::List(items)
                     }
                     other => other,
                 };
@@ -3288,19 +3341,30 @@ impl<'a> Parser<'a> {
                 let mut loops = prof_val.as_region_2d(&ctx)?;
                 let z0 = get_num(1, "z0", Some(0.0))?;
                 let z1 = get_num(2, "z1", Some(1.0))?;
+                let mut explicit_holes: Vec<Vec<(f64, f64)>> = Vec::new();
                 if let Some(holes_v) = kw.get("holes") {
                     if let Val::List(items) = holes_v {
                         for h in items {
-                            loops.push(h.as_vec2_list(&ctx)?);
+                            explicit_holes.push(h.as_vec2_list(&ctx)?);
                         }
                     } else {
                         return Err(format!("{ctx}: holes must be list of 2D polygons"));
                     }
                 }
-                if loops.len() == 1 {
+                if loops.len() == 1 && explicit_holes.is_empty() {
                     sculta_core::primitives::make_extrude_2d(&loops[0], z0, z1, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
+                } else if loops.len() == 1 {
+                    sculta_core::curves::make_extrude_2d_with_holes(
+                        &loops[0],
+                        &explicit_holes,
+                        z0,
+                        z1,
+                        op_id,
+                    )
+                    .map_err(|e| format!("{ctx}: {e}"))?
                 } else {
+                    loops.extend(explicit_holes);
                     sculta_core::sketch2d::extrude_region_2d(&loops, z0, z1, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 }
@@ -3457,8 +3521,14 @@ impl<'a> Parser<'a> {
                     .as_str(&ctx)?;
                 let h = get_num_any(1, &["size", "h", "height"], Some(0.5))?;
                 let d = get_num_any(2, &["depth", "d", "t"], Some(0.1))?;
-                sculta_core::primitives::make_text_3d(txt, h, d, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                let mesh = sculta_core::primitives::make_text_3d(txt, h, d, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                if txt.chars().any(|c| c.is_ascii_lowercase()) {
+                    self.scene.push_warning(format!(
+                        "{ctx}: lowercase letters in \"{txt}\" are drawn as capitals (the built-in font has capitals only)"
+                    ));
+                }
+                mesh
             }
             "gear" => {
                 let teeth = whole_count_named(
@@ -4067,20 +4137,31 @@ impl<'a> Parser<'a> {
                     .transpose()?
                     .unwrap_or(1.0);
                 let mut loops = region_a;
+                let mut explicit_holes: Vec<Vec<(f64, f64)>> = Vec::new();
                 if let Some(holes_v) = kw.get("holes") {
                     if let Val::List(items) = holes_v {
                         for h in items {
-                            loops.push(h.as_vec2_list(&ctx)?);
+                            explicit_holes.push(h.as_vec2_list(&ctx)?);
                         }
                     } else {
                         return Err(format!("{ctx}: holes must be list of 2D polygons"));
                     }
                 }
                 let op_id = self.scene.next_op();
-                let mut mesh = if loops.len() == 1 {
+                let mut mesh = if loops.len() == 1 && explicit_holes.is_empty() {
                     sculta_core::primitives::make_extrude_2d(&loops[0], z0, z1, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
+                } else if loops.len() == 1 {
+                    sculta_core::curves::make_extrude_2d_with_holes(
+                        &loops[0],
+                        &explicit_holes,
+                        z0,
+                        z1,
+                        op_id,
+                    )
+                    .map_err(|e| format!("{ctx}: {e}"))?
                 } else {
+                    loops.extend(explicit_holes);
                     sculta_core::sketch2d::extrude_region_2d(&loops, z0, z1, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 };
@@ -4597,6 +4678,10 @@ impl<'a> Parser<'a> {
                 {
                     rgba[3] = av.as_num(&ctx)? as f32;
                 }
+                warn_if_outside_unit(self.scene, &ctx, "color", &rgba[..3]);
+                warn_if_outside_unit(self.scene, &ctx, "alpha", &rgba[3..]);
+                warn_if_outside_unit(self.scene, &ctx, "metallic", &[metallic]);
+                warn_if_outside_unit(self.scene, &ctx, "roughness", &[roughness]);
                 rgba = [
                     rgba[0].clamp(0.0, 1.0),
                     rgba[1].clamp(0.0, 1.0),
@@ -4605,11 +4690,9 @@ impl<'a> Parser<'a> {
                 ];
                 let emissive = if let Some(ev) = kw.get("emissive") {
                     let v = ev.as_vec3(&ctx)?;
-                    [
-                        (v.x as f32).clamp(0.0, 1.0),
-                        (v.y as f32).clamp(0.0, 1.0),
-                        (v.z as f32).clamp(0.0, 1.0),
-                    ]
+                    let e = [v.x as f32, v.y as f32, v.z as f32];
+                    warn_if_outside_unit(self.scene, &ctx, "emissive", &e);
+                    e.map(|c| c.clamp(0.0, 1.0))
                 } else {
                     [0.0, 0.0, 0.0]
                 };
@@ -4618,16 +4701,27 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(1.0) as f32;
+                warn_if_outside_range(
+                    self.scene,
+                    &ctx,
+                    "emissive_strength",
+                    &[emissive_strength],
+                    0.0,
+                    f32::INFINITY,
+                    "",
+                );
                 let transmission = kw
                     .get("transmission")
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(0.0) as f32;
+                warn_if_outside_unit(self.scene, &ctx, "transmission", &[transmission]);
                 let ior = kw
                     .get("ior")
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(1.5) as f32;
+                warn_if_outside_range(self.scene, &ctx, "ior", &[ior], 1.0, 3.0, "");
                 let double_sided = kw
                     .get("double_sided")
                     .map(|v| v.as_bool(&ctx))
@@ -4697,6 +4791,8 @@ impl<'a> Parser<'a> {
                 {
                     rgba[3] = av.as_num(&ctx)? as f32;
                 }
+                warn_if_outside_unit(self.scene, &ctx, "color", &rgba[..3]);
+                warn_if_outside_unit(self.scene, &ctx, "alpha", &rgba[3..]);
                 rgba = [
                     rgba[0].clamp(0.0, 1.0),
                     rgba[1].clamp(0.0, 1.0),
@@ -5041,13 +5137,22 @@ impl<'a> Parser<'a> {
             "vcolor" | "bake_color" => {
                 let mut params = sculta_core::ops::VColorParams::default();
                 if let Some(cv) = kw.get("color").or_else(|| pos.first()) {
-                    params.color = Some(cv.as_rgba(&ctx)?);
+                    let c = cv.as_rgba(&ctx)?;
+                    warn_if_outside_unit(self.scene, &ctx, "color", &c[..3]);
+                    warn_if_outside_unit(self.scene, &ctx, "alpha", &c[3..]);
+                    params.color = Some(c);
                 }
                 if let Some(lv) = kw.get("low") {
-                    params.low = Some(lv.as_rgba(&ctx)?);
+                    let c = lv.as_rgba(&ctx)?;
+                    warn_if_outside_unit(self.scene, &ctx, "low", &c[..3]);
+                    warn_if_outside_unit(self.scene, &ctx, "alpha", &c[3..]);
+                    params.low = Some(c);
                 }
                 if let Some(hv) = kw.get("high") {
-                    params.high = Some(hv.as_rgba(&ctx)?);
+                    let c = hv.as_rgba(&ctx)?;
+                    warn_if_outside_unit(self.scene, &ctx, "high", &c[..3]);
+                    warn_if_outside_unit(self.scene, &ctx, "alpha", &c[3..]);
+                    params.high = Some(c);
                 }
                 if params.low.is_some() != params.high.is_some() {
                     return Err(format!(
@@ -5067,7 +5172,10 @@ impl<'a> Parser<'a> {
                     params.sun = Some(sv.as_vec3(&ctx)?);
                 }
                 if let Some(shv) = kw.get("shadow") {
-                    params.shadow = Some(shv.as_rgba(&ctx)?);
+                    let c = shv.as_rgba(&ctx)?;
+                    warn_if_outside_unit(self.scene, &ctx, "shadow", &c[..3]);
+                    warn_if_outside_unit(self.scene, &ctx, "alpha", &c[3..]);
+                    params.shadow = Some(c);
                 }
                 if let Some(av) = kw.get("ambient") {
                     params.ambient = av.as_num(&ctx)? as f32;

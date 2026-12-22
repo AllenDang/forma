@@ -1894,6 +1894,17 @@ pub fn make_sheet(
         }
     }
 
+    // Collapse degenerate grid edges (e.g. triangular sheets passed as `[[p, q], [r, r]]`) so no
+    // zero-area rim sliver or duplicate apex vertices are left behind (#832).
+    let has_degenerate_edge = (0..rows).any(|r| {
+        (0..n_u).any(|c| (grid[r][c] - grid[r][(c + 1) % cols]).len_sq() < 1e-24)
+    }) || (0..(rows - 1)).any(|r| {
+        (0..cols).any(|c| (grid[r][c] - grid[r + 1][c]).len_sq() < 1e-24)
+    });
+    if has_degenerate_edge {
+        m.weld_and_clean((thickness * 1e-6).min(1e-9));
+    }
+
     m.ensure_outward_winding();
     Ok(m)
 }

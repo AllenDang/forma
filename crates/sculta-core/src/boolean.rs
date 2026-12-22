@@ -5489,6 +5489,36 @@ fn bounds_share_volume(a: &Aabb, b: &Aabb) -> bool {
     lo.x < hi.x && lo.y < hi.y && lo.z < hi.z
 }
 
+/// Rotation-invariant effective wall/sheet thickness `2 * |vol| / surface_area`.
+/// For a plate or tilted thin sheet of thickness `t` this equals `t`; for a cube or sphere of
+/// diameter `d` it equals `d / 3` (well inside `BOOL_FEATURE_RATIO`).
+fn mesh_effective_thickness(mesh: &PolyMesh) -> Option<f64> {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return None;
+    }
+    let o = mesh.verts[0];
+    let mut vol6 = 0.0_f64;
+    let mut area2 = 0.0_f64;
+    for f in &mesh.faces {
+        let fv = &f.verts;
+        if fv.len() < 3 {
+            continue;
+        }
+        let a = mesh.verts[fv[0]] - o;
+        for i in 1..(fv.len() - 1) {
+            let b = mesh.verts[fv[i]] - o;
+            let c = mesh.verts[fv[i + 1]] - o;
+            area2 += (b - a).cross(c - a).len();
+            vol6 += a.dot(b.cross(c));
+        }
+    }
+    if !area2.is_finite() || area2 <= 1e-30 || !vol6.is_finite() {
+        return None;
+    }
+    let t = (2.0 / 3.0) * vol6.abs() / area2;
+    (t > 0.0 && t.is_finite()).then_some(t)
+}
+
 fn boolean_op_unchecked_core(
     a_op: OperandA<'_>,
     b: &PolyMesh,
@@ -5587,6 +5617,17 @@ fn boolean_op_unchecked_core(
             for d in [s.x, s.y, s.z] {
                 if d > floor && d < f {
                     f = d;
+                }
+            }
+        }
+        // Tilted thin sheets and shells can have large axis-aligned AABB extents even when their
+        // physical thickness is tiny (#832). Include rotation-invariant `2 * |vol| / area`.
+        for m in [a_op.as_ref(), b] {
+            if m.faces.len() <= 4096 {
+                if let Some(t) = mesh_effective_thickness(m) {
+                    if t > floor && t < f {
+                        f = t;
+                    }
                 }
             }
         }

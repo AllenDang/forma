@@ -2076,3 +2076,40 @@ fn issue_799_inset_merges_coplanar_regions_on_boolean_and_bisected_faces() {
         .count();
     assert_eq!(l_rims, 6);
 }
+
+#[test]
+fn issue_775_extrude2d_rejects_holes_outside_touching_or_overlapping() {
+    use sculta_core::curves::make_extrude_2d_with_holes;
+    let outer = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
+    let sq = |x0: f64, y0: f64, x1: f64, y1: f64| vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    for (holes, needle) in [
+        (vec![sq(5.0, 5.0, 6.0, 6.0)], "hole 0 must lie strictly inside"),
+        (vec![sq(0.0, 1.0, 1.0, 2.0)], "hole 0 must lie strictly inside"),
+        (vec![sq(3.0, 1.0, 5.0, 2.0)], "hole 0 must lie strictly inside"),
+        (
+            vec![sq(1.0, 1.0, 2.5, 2.0), sq(2.0, 1.0, 3.0, 2.0)],
+            "holes 0 and 1 overlap",
+        ),
+        (
+            vec![sq(1.0, 1.0, 2.0, 2.0), sq(2.0, 1.0, 3.0, 2.0)],
+            "holes 0 and 1 overlap",
+        ),
+        (
+            vec![sq(1.0, 1.0, 3.0, 3.0), sq(1.5, 1.5, 2.5, 2.5)],
+            "holes 0 and 1 overlap",
+        ),
+    ] {
+        let err = make_extrude_2d_with_holes(&outer, &holes, 0.0, 1.0, 1).unwrap_err();
+        assert!(err.contains(needle), "{holes:?}: {err}");
+    }
+    let valid = make_extrude_2d_with_holes(
+        &outer,
+        &[sq(0.5, 0.5, 1.5, 1.5), sq(2.0, 2.0, 3.0, 3.0)],
+        0.0,
+        1.0,
+        1,
+    )
+    .expect("two disjoint interior holes");
+    let inv = MeshInvariants::compute(&valid);
+    assert!(inv.watertight && (inv.volume - 14.0).abs() < 1e-6, "{inv:?}");
+}

@@ -69,7 +69,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 
 ## 3. Sculta-Pipe Language Reference
 
-- **Syntax:** `name = expr | op | op` (multi-line `|` supported). Assign edits back to a part, e.g. `plate = plate | cut(tool)`. A standalone mesh becomes `result` only when there are no named parts. Assign mesh lists or use `part = union([...])`.
+- **Syntax:** `name = expr | op | op` (multi-line `|` supported). Assign edits back to a part, e.g. `plate = plate | cut(tool)`. A standalone mesh becomes `result` only when there are no named parts. Assign mesh lists to a `_name` helper or use `part = union([...])`.
 - **Comments** start with `#` and run to the end of the line. Use `//` for floor division. Block comments (`/* */`) are unsupported.
 - **Parametric helpers:**
   - Persistent scalars across MCP `eval` calls (`m = 2.0`, `h = 8.0`; rolled back by `tx`).
@@ -102,7 +102,7 @@ Minimize round-trips and output tokens by treating `Sculta-Pipe` as a parametric
 | `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | Curved handle / arc sweep |
 | `tube([(x,y,z), ...], r=0.08)` | Polyline pipe sweep |
 | `sheet([[(x,y,z), ...], ...], t=0.02)` | Thickened surface through a grid of points (cloth, canopy, curved panel) |
-| `text3d("TEXT", height=0.3, depth=0.08)` | Watertight 3D extruded vector text |
+| `text3d("TEXT", height=0.3, depth=0.08)` | Watertight 3D extruded vector text (uppercase-only built-in font) |
 | `load("path.glb\|obj\|stl")` | Import existing `.glb`, `.obj`, or `.stl` mesh (or uploaded asset key in `sculta-server`) |
 
 ### Operations & Selectors
