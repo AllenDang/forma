@@ -29,7 +29,7 @@ pub(crate) fn write_stdout_line(line: &str) -> bool {
 
 const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
 const PREVIEW_OPTIONS: &str =
-    "[--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale]";
+    "[--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa]";
 const DRAW_OPTIONS: &str = "[--callouts] [--fit SPEC]";
 
 fn command_usage(cmd: &str) -> Option<String> {
@@ -73,6 +73,7 @@ fn print_help() {
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
            --mode MODE           Preview mode: shaded|section|wire|scale (default: shaded)\n\
+           --aa                  Enable 2x supersampled antialiasing on PNG previews\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
            --camera FILE         Render one JSON camera frame (eye, target, up, width, height,\n\
                                  and ortho_height or fov_y_degrees)\n\
@@ -565,6 +566,7 @@ fn main() {
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
     let mut render_mode = sculta_core::RenderMode::Shaded;
+    let mut render_aa = false;
     let mut camera_path = None;
     let mut preset_option = false;
     let mut in_file: Option<String> = None;
@@ -703,6 +705,11 @@ fn main() {
                     process::exit(2);
                 });
                 i += 2;
+            }
+            "--aa" => {
+                preset_option = true;
+                render_aa = true;
+                i += 1;
             }
             "--strict" => {
                 strict = true;
@@ -924,22 +931,27 @@ fn main() {
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("png"))
                 {
+                    let preview_opts = sculta_core::render::PreviewOptions {
+                        mode: render_mode,
+                        aa: render_aa,
+                        ..Default::default()
+                    };
                     let res = if let Some(ref path) = camera_path {
                         camera::render(&scene, export_scene, path, out)
                     } else if export_scene {
-                        scene.render_preview_scene_view_with_mode(
+                        scene.render_preview_scene_view_with_options(
                             out,
                             render_size,
                             &render_view,
-                            render_mode,
+                            preview_opts,
                         )
                     } else {
-                        scene.render_preview_view_with_mode(
+                        scene.render_preview_view_with_options(
                             out,
                             None,
                             render_size,
                             &render_view,
-                            render_mode,
+                            preview_opts,
                         )
                     };
                     if let Err(e) = res {

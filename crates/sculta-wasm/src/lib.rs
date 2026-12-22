@@ -771,6 +771,7 @@ pub unsafe extern "C" fn sculta_session_export_view_png_mode(
             hide_labels: hide_labels != 0,
             mode,
             unit_label: Some(scene.unit.symbol()),
+            ..Default::default()
         };
         let res = mesh.and_then(|m| {
             sculta_core::render::render_view_png_with_options(&m, sz, &view, options)

@@ -227,6 +227,8 @@ pub struct Scene {
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
     pub eval_warnings: Vec<String>,
+    /// Persistent seam-wrinkle hints recorded by uncreased `subsurf()` for `lint()` (#764).
+    pub subsurf_seam_warnings: Vec<String>,
 }
 
 impl Default for Scene {
@@ -273,6 +275,7 @@ impl Scene {
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
+            subsurf_seam_warnings: Vec::new(),
         }
     }
 
@@ -839,6 +842,40 @@ impl Scene {
     }
 
     /// Render a named view with explicit [`crate::render::RenderMode`] to a PNG file.
+    /// Render a named view with explicit [`crate::render::PreviewOptions`] to a PNG file.
+    pub fn render_preview_view_with_options(
+        &self,
+        path: &Path,
+        part_opt: Option<&str>,
+        size: usize,
+        view: &str,
+        mut opts: crate::render::PreviewOptions,
+    ) -> Result<(), SceneError> {
+        let mesh = self.merged_mesh(part_opt)?;
+        if opts.unit_label.is_none() {
+            opts.unit_label = Some(self.unit.symbol());
+        }
+        crate::render::render_view_png_file_with_options(&mesh, path, size, view, opts)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Render a named view of ALL named parts with explicit [`crate::render::PreviewOptions`] to a PNG file.
+    pub fn render_preview_scene_view_with_options(
+        &self,
+        path: &Path,
+        size: usize,
+        view: &str,
+        mut opts: crate::render::PreviewOptions,
+    ) -> Result<(), SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        if opts.unit_label.is_none() {
+            opts.unit_label = Some(self.unit.symbol());
+        }
+        crate::render::render_view_png_file_with_options(&mesh, path, size, view, opts)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Render a named view with explicit [`crate::render::RenderMode`] to a PNG file.
     pub fn render_preview_view_with_mode(
         &self,
         path: &Path,
@@ -847,14 +884,16 @@ impl Scene {
         view: &str,
         mode: crate::render::RenderMode,
     ) -> Result<(), SceneError> {
-        let mesh = self.merged_mesh(part_opt)?;
-        let opts = crate::render::PreviewOptions {
-            mode,
-            unit_label: Some(self.unit.symbol()),
-            ..Default::default()
-        };
-        crate::render::render_view_png_file_with_options(&mesh, path, size, view, opts)
-            .map_err(SceneError::OpFailed)
+        self.render_preview_view_with_options(
+            path,
+            part_opt,
+            size,
+            view,
+            crate::render::PreviewOptions {
+                mode,
+                ..Default::default()
+            },
+        )
     }
 
     /// Render a named view of ALL named parts with explicit [`crate::render::RenderMode`] to a PNG file.
@@ -865,14 +904,15 @@ impl Scene {
         view: &str,
         mode: crate::render::RenderMode,
     ) -> Result<(), SceneError> {
-        let mesh = self.merged_scene_mesh()?;
-        let opts = crate::render::PreviewOptions {
-            mode,
-            unit_label: Some(self.unit.symbol()),
-            ..Default::default()
-        };
-        crate::render::render_view_png_file_with_options(&mesh, path, size, view, opts)
-            .map_err(SceneError::OpFailed)
+        self.render_preview_scene_view_with_options(
+            path,
+            size,
+            view,
+            crate::render::PreviewOptions {
+                mode,
+                ..Default::default()
+            },
+        )
     }
 
     /// Render a named view with explicit [`crate::render::RenderMode`] to PNG bytes.
@@ -1721,6 +1761,7 @@ impl Scene {
         self.revision += 1;
         self.query_notes.clear();
         self.eval_warnings.clear();
+        self.subsurf_seam_warnings.clear();
         Ok(())
     }
 
@@ -1734,6 +1775,7 @@ impl Scene {
         self.revision += 1;
         self.query_notes.clear();
         self.eval_warnings.clear();
+        self.subsurf_seam_warnings.clear();
         Ok(())
     }
 
@@ -3077,6 +3119,14 @@ impl Scene {
                 code: BOOLEAN_APPROXIMATE_CODE.into(),
                 part: "scene".into(),
                 message: "A Boolean used a shifted tool. Its displacement does not bound the output error.".into(),
+            });
+        }
+        for warn in &self.subsurf_seam_warnings {
+            findings.push(LintFinding {
+                severity: LintSeverity::Warn,
+                code: "SUBSURF_SEAM_WRINKLE".into(),
+                part: "scene".into(),
+                message: warn.clone(),
             });
         }
         let active_parts: Vec<(&String, &Arc<CachedPart>)> = self

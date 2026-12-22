@@ -130,6 +130,7 @@ pub fn eval_script_with_unit_typed(
             .map_err(|e| LangError::from_scene("eval", e))?;
         sc.take_notes();
         sc.take_warnings();
+        sc.subsurf_seam_warnings.clear();
         let (_, events) = sculta_core::boolean::with_tool_nudge_report(|| match dialect {
             Dialect::Pipe => pipeline::eval_pipe_inner(sc, src),
             Dialect::Compact => compact::eval_compact_inner(sc, src).map_err(|e| {

@@ -1322,3 +1322,51 @@ fn issue_830_similarity_transforms_carry_cached_checks_and_guard_huge_moves() {
         .expect_err("1048576 collapses 1e-10 gap into overlap");
     assert!(err.contains("overlap"), "{err}");
 }
+
+#[test]
+fn issue_764_subsurf_boolean_seam_creases_and_wrinkle_hint() {
+    use sculta_core::invariants::LintOptions;
+    use sculta_core::ops::count_sharp_dihedral_edges;
+
+    // 1. Plain subsurf(1) after curved boolean emits seam-wrinkle warning + lint finding.
+    let mut s_plain = Scene::new();
+    s_plain.strict_manifold = true;
+    let obs = eval_script(
+        &mut s_plain,
+        Dialect::Pipe,
+        r#"
+units("mm")
+a = sphere(12, segs=48) | add(cone(5, 0, 10) | rot(0, 90, 0) | move(13, 0, 0)) | subsurf(1)
+"#,
+    )
+    .expect("plain subsurf is still manifold");
+    assert!(
+        obs.warnings.iter().any(|w| w.contains("crease=true") && w.contains("crease=20")),
+        "expected subsurf seam wrinkle hint, got: {:?}",
+        obs.warnings
+    );
+    let rep = s_plain.lint(LintOptions::default());
+    assert!(
+        rep.findings.iter().any(|f| f.code == "SUBSURF_SEAM_WRINKLE"),
+        "expected SUBSURF_SEAM_WRINKLE lint finding, got: {:?}",
+        rep.findings
+    );
+
+    // 2. subsurf(1, crease=true) auto-creases the 51.9 deg boolean seam cleanly (zero convex spikes).
+    let mut s_creased = Scene::new();
+    s_creased.strict_manifold = true;
+    let obs_creased = eval_script(
+        &mut s_creased,
+        Dialect::Pipe,
+        r#"
+units("mm")
+a = sphere(12, segs=48) | add(cone(5, 0, 10) | rot(0, 90, 0) | move(13, 0, 0)) | subsurf(1, crease=true)
+"#,
+    )
+    .expect("creased subsurf");
+    let mesh = s_creased.get_part("a").unwrap();
+    let (conv, conc) = count_sharp_dihedral_edges(mesh, 15.0);
+    assert_eq!(conv, 0, "crease=true should eliminate convex seam spikes (got {conv})");
+    assert!(conc > 0, "seam crease loop should remain sharp");
+    assert!(obs_creased.warnings.is_empty());
+}

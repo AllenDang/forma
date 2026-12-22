@@ -4696,21 +4696,22 @@ impl<'a> Parser<'a> {
                     .unwrap_or(1.0);
                 let lv = whole_count(lv, &ctx)?;
                 warn_if_clamped(self.scene, "subsurf", "levels", lv, 0, 4);
-                let crease_deg = if let Some(cv) = kw.get("crease").or_else(|| pos.get(1)) {
-                    match cv {
-                        Val::Bool(true) => Some(55.0),
-                        Val::Bool(false) => None,
-                        Val::Num(deg) if deg.is_finite() && *deg > 0.0 => Some(*deg),
-                        Val::Num(deg) if deg.is_finite() && *deg <= 0.0 => None,
-                        _ => {
-                            return Err(format!(
-                                "{ctx}: invalid crease value (expected bool or finite angle in degrees)"
-                            ))
+                let (crease_deg, crease_seams) =
+                    if let Some(cv) = kw.get("crease").or_else(|| pos.get(1)) {
+                        match cv {
+                            Val::Bool(true) => (Some(55.0), true),
+                            Val::Bool(false) => (None, false),
+                            Val::Num(deg) if deg.is_finite() && *deg > 0.0 => (Some(*deg), false),
+                            Val::Num(deg) if deg.is_finite() && *deg <= 0.0 => (None, false),
+                            _ => {
+                                return Err(format!(
+                                    "{ctx}: invalid crease value (expected bool or finite angle in degrees)"
+                                ))
+                            }
                         }
-                    }
-                } else {
-                    None
-                };
+                    } else {
+                        (None, false)
+                    };
                 let eff_lv = lv.min(4);
                 if self.scene.max_faces_per_part > 0 && eff_lv > 0 {
                     let corners: usize = mesh.faces.iter().map(|f| f.verts.len()).sum();
@@ -4724,9 +4725,35 @@ impl<'a> Parser<'a> {
                         ));
                     }
                 }
-                Ok(sculta_core::ops::subsurf_catmull_clark_creased(
-                    &mesh, lv, crease_deg, op_id,
-                ))
+                let before_sharp = if eff_lv > 0 && crease_deg.is_none() {
+                    Some(sculta_core::ops::count_sharp_dihedral_edges(&mesh, 15.0))
+                } else {
+                    None
+                };
+                let out = sculta_core::ops::subsurf_catmull_clark_with_seam_creases(
+                    &mesh,
+                    lv,
+                    crease_deg,
+                    crease_seams,
+                    op_id,
+                );
+                if let Some((conv_before, conc_before)) = before_sharp {
+                    if conc_before >= 4 {
+                        let (conv_after, _) =
+                            sculta_core::ops::count_sharp_dihedral_edges(&out, 15.0);
+                        if conv_after >= conv_before + 12
+                            && conv_after > conv_before.saturating_mul(2)
+                        {
+                            let new_spikes = conv_after - conv_before;
+                            let msg = format!(
+                                "subsurf: smooth subdivision creased/wrinkled a seam ({new_spikes} new sharp convex edges >15°); pass crease=true or crease=20 to keep boolean seams clean"
+                            );
+                            self.scene.subsurf_seam_warnings.push(msg.clone());
+                            self.scene.push_warning(msg);
+                        }
+                    }
+                }
+                Ok(out)
             }
             "move" | "translate" => {
                 let v = if pos.len() == 1 {

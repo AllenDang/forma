@@ -2343,3 +2343,170 @@ fn issue_820_indexed_triangles_export_and_glb_roundtrip() {
     let inv = MeshInvariants::compute(&reloaded);
     assert!(inv.watertight && (inv.volume - 8.0).abs() < 1e-4, "{inv:?}");
 }
+
+#[test]
+fn issue_767_gear_shell_survives_tooth_neck_pinch_band() {
+    for (z, m, h, band) in [
+        (20_usize, 0.1, 0.3, [0.074, 0.078, 0.082, 0.086, 0.088]),
+        (8, 0.1, 0.5, [0.089, 0.091, 0.093, 0.095, 0.097]),
+        (12, 0.1, 0.5, [0.095, 0.097, 0.099, 0.101, 0.103]),
+    ] {
+        let g = sculta_core::primitives::make_gear(z, m, h, 20.0, 0.0, 1).unwrap();
+        let g_vol = MeshInvariants::compute(&g).volume;
+        let mut prev_vol = 0.0;
+        for t in band {
+            for open in [true, false] {
+                let shelled = sculta_core::ops::shell_solid(&g, t, open, 2)
+                    .unwrap_or_else(|e| panic!("gear({z}, m={m})|shell({t}, open={open}): {e}"));
+                let inv = MeshInvariants::compute(&shelled);
+                assert!(
+                    inv.watertight
+                        && inv.consistent_winding
+                        && inv.non_manifold_edges == 0
+                        && inv.boundary_edges == 0,
+                    "gear({z})|shell({t}, open={open}): {inv:?}"
+                );
+                assert!(inv.volume > 0.0 && inv.volume < g_vol);
+                if open {
+                    assert!(inv.volume >= prev_vol, "wall volume must grow with thickness");
+                    prev_vol = inv.volume;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_763_many_vertex_360pt_knob_boolean_exact_without_shift() {
+    use sculta_core::boolean::{boolean_op, with_tool_nudge_report, BoolOp};
+    use sculta_core::curves::make_extrude_2d_with_holes;
+    use sculta_core::primitives::make_box;
+
+    let mut plate = make_box(30.0, 30.0, 3.0, 1);
+    plate.translate(Vec3::new(0.0, 0.0, 1.5));
+
+    for shift in [0usize, 1, 72] {
+        let pts: Vec<(f64, f64)> = (0..360)
+            .map(|i| {
+                let k = ((i + shift) % 360) as f64;
+                let r = 8.0 + 0.3 * (k * 0.087266463).sin();
+                (r * (k * 0.017453293).cos(), r * (k * 0.017453293).sin())
+            })
+            .collect();
+        let knob = make_extrude_2d_with_holes(&pts, &[], 2.5, 4.5, 2).expect("knob");
+        let (res, nudges) =
+            with_tool_nudge_report(|| boolean_op(&plate, &knob, BoolOp::Union, None, 3))
+                .expect("360-pt union");
+        assert!(nudges.is_empty(), "shift={shift} used tool nudge: {nudges:?}");
+        let inv = MeshInvariants::compute(&res);
+        assert!(
+            inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0 && inv.genus == 0,
+            "shift={shift}: {inv:?}"
+        );
+        assert!((inv.volume - 3001.789).abs() < 0.05, "shift={shift} vol={}", inv.volume);
+    }
+
+    // Cut through-hole with 240-pt lobed outline also succeeds cleanly without shift.
+    let pts240: Vec<(f64, f64)> = (0..240)
+        .map(|i| {
+            let a = (i as f64) * std::f64::consts::TAU / 240.0;
+            let r = 8.0 + 0.3 * (5.0 * a).sin();
+            (r * a.cos(), r * a.sin())
+        })
+        .collect();
+    let cutter = make_extrude_2d_with_holes(&pts240, &[], -0.5, 3.5, 4).expect("cutter");
+    let (cut_res, nudges) =
+        with_tool_nudge_report(|| boolean_op(&plate, &cutter, BoolOp::Difference, None, 5))
+            .expect("240-pt cut");
+    assert!(nudges.is_empty(), "240-pt cut nudged: {nudges:?}");
+    let cut_inv = MeshInvariants::compute(&cut_res);
+    assert!(cut_inv.watertight && cut_inv.genus == 1, "{cut_inv:?}");
+}
+
+#[test]
+fn issue_788_symmetric_bevel_miter_creases_and_2x_ssaa() {
+    use sculta_core::ops::bevel_edges;
+    use sculta_core::primitives::make_box;
+    use sculta_core::render::{render_view_png_with_options, PreviewOptions};
+    use sculta_core::selector::EdgeSelector;
+
+    let b = make_box(200.0, 140.0, 200.0, 1);
+    let b1 = bevel_edges(&b, &EdgeSelector::Vertical, 24.0, 1, 2).expect("vertical bevel");
+    let m = bevel_edges(&b1, &EdgeSelector::TopRim, 12.0, 1, 3).expect("top_rim bevel");
+
+    // Default planar crease threshold (25 deg) captures all 8 symmetric 31.4 deg miter edges,
+    // matching explicit crease_angle_deg = Some(25.0) byte-for-byte.
+    let def_png =
+        render_view_png_with_options(&m, 256, "iso", PreviewOptions::default()).expect("iso");
+    let explicit_25 = render_view_png_with_options(
+        &m,
+        256,
+        "iso",
+        PreviewOptions {
+            crease_angle_deg: Some(25.0),
+            ..Default::default()
+        },
+    )
+    .expect("iso 25");
+    assert_eq!(def_png, explicit_25, "default should draw all 31.4 deg planar bevel miters");
+
+    let suppressed_40 = render_view_png_with_options(
+        &m,
+        256,
+        "iso",
+        PreviewOptions {
+            crease_angle_deg: Some(40.0),
+            ..Default::default()
+        },
+    )
+    .expect("iso 40");
+    assert_ne!(def_png, suppressed_40, "31.4 deg miter edges must visibly render at default");
+
+    // Opt-in 2x SSAA produces a valid PNG of the same 256x256 dimensions and softens jagged edges.
+    let aa_png = render_view_png_with_options(
+        &m,
+        256,
+        "iso",
+        PreviewOptions {
+            aa: true,
+            ..Default::default()
+        },
+    )
+    .expect("iso aa");
+    assert_eq!(&aa_png[..8], b"\x89PNG\r\n\x1a\n");
+    let w = u32::from_be_bytes(aa_png[16..20].try_into().unwrap());
+    let h = u32::from_be_bytes(aa_png[20..24].try_into().unwrap());
+    assert_eq!((w, h), (256, 256));
+    assert_ne!(def_png, aa_png, "2x SSAA must produce antialiased output distinct from 1x");
+}
+
+#[test]
+fn issue_146_svg_blueprint_hlr_and_adaptive_vol() {
+    use sculta_core::primitives::make_box;
+    use sculta_core::render::render_blueprint_svg_string;
+
+    // 1. Isometric panel removes the 3 hidden back edges of a box (9 visible edges, not 12).
+    let cube = make_box(2.0, 2.0, 2.0, 1);
+    let svg = render_blueprint_svg_string(&cube, "cube").expect("svg");
+    let iso_start = svg.find("ISOMETRIC 3/4").expect("iso panel");
+    let iso_end = svg[iso_start..].find("</g>").expect("iso group end") + iso_start;
+    let iso_section = &svg[iso_start..iso_end];
+    let iso_lines = iso_section.matches("<line ").count();
+    assert_eq!(
+        iso_lines, 9,
+        "isometric HLR of a cube should show 9 visible edges (hiding 3 back edges), got {iso_lines}"
+    );
+    assert!(
+        !iso_section.contains("stroke-dasharray"),
+        "isometric panel should hide occluded edges rather than drawing wireframe"
+    );
+
+    // 2. Tiny mm-scale box in metres prints scientific volume instead of 0.0000.
+    let tiny = make_box(0.01, 0.01, 0.01, 1);
+    let tiny_svg = render_blueprint_svg_string(&tiny, "tiny").expect("tiny svg");
+    assert!(
+        tiny_svg.contains("VOL:  1.000e-6 m^3"),
+        "expected scientific volume in SVG title block, got: {}",
+        &tiny_svg[tiny_svg.find("VOL:").unwrap_or(0)..]
+    );
+}
