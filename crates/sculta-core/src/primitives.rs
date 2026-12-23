@@ -2608,6 +2608,28 @@ pub fn make_gear(
     bore: f64,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    make_gear_helical(teeth, module, height, pressure_angle_deg, bore, 0.0, None, op_id)
+}
+
+/// Involute spur or helical gear (#466). When `helix_deg == 0`, builds a standard spur gear;
+/// when non-zero (`|helix_deg| <= 60`), extrudes twisted tooth flank strips without subdividing
+/// flat top/bottom end caps (~6x fewer triangles than `deform("twist")`).
+#[expect(clippy::too_many_arguments, reason = "parametric involute gear dimensions + helix angle/steps")]
+pub fn make_gear_helical(
+    teeth: usize,
+    module: f64,
+    height: f64,
+    pressure_angle_deg: f64,
+    bore: f64,
+    helix_deg: f64,
+    helix_steps: Option<usize>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if !helix_deg.is_finite() || helix_deg.abs() > 60.0 {
+        return Err(format!(
+            "gear: helix angle must be finite and in -60..=60 degrees (got {helix_deg})"
+        ));
+    }
     if !(4..=200).contains(&teeth) {
         return Err(format!("gear: teeth must be in 4..=200 (got {teeth})"));
     }
@@ -2737,7 +2759,7 @@ pub fn make_gear(
     }
 
     let hz = height * 0.5;
-    if bore > 0.0 {
+    let bore_hole = if bore > 0.0 {
         let bore_segs = 32usize;
         let mut hole = Vec::with_capacity(bore_segs);
         for i in 0..bore_segs {
@@ -2745,10 +2767,128 @@ pub fn make_gear(
             let (s, c) = a.sin_cos();
             hole.push((bore * c, bore * s));
         }
-        crate::curves::make_extrude_2d_with_holes(&profile, &[hole], -hz, hz, op_id)
+        Some(hole)
     } else {
-        make_extrude_2d(&profile, -hz, hz, op_id)
+        None
+    };
+
+    if helix_deg.abs() <= 1e-9 {
+        return if let Some(hole) = bore_hole {
+            crate::curves::make_extrude_2d_with_holes(&profile, &[hole], -hz, hz, op_id)
+        } else {
+            make_extrude_2d(&profile, -hz, hz, op_id)
+        };
     }
+
+    // Helical gear: twist about Z across `height` by `total_twist = height * tan(helix) / rp`,
+    // keeping mid-plane z=0 aligned on +X so opposite-hand mating gears keep standard mesh phase.
+    let total_twist = height * helix_deg.to_radians().tan() / rp;
+    let steps = helix_steps
+        .unwrap_or_else(|| ((total_twist.abs().to_degrees() / 4.0).ceil() as usize).clamp(4, 32))
+        .clamp(2, 64);
+
+    let rot2 = |(x, y): (f64, f64), ang: f64| -> (f64, f64) {
+        let (s, c) = ang.sin_cos();
+        (x * c - y * s, x * s + y * c)
+    };
+
+    let mut m = PolyMesh::new();
+    let n_out = profile.len();
+    let mut out_rings: Vec<Vec<usize>> = Vec::with_capacity(steps + 1);
+    for layer in 0..=steps {
+        let u = (layer as f64) / (steps as f64);
+        let z = -hz + height * u;
+        let ang = total_twist * (u - 0.5);
+        let mut ring = Vec::with_capacity(n_out);
+        for &pt in &profile {
+            let (rx, ry) = rot2(pt, ang);
+            ring.push(m.add_vert(Vec3::new(rx, ry, z)));
+        }
+        out_rings.push(ring);
+    }
+
+    // Outer helical tooth flank triangles (triangulated quads keep every face planar).
+    for layer in 0..steps {
+        let r0 = &out_rings[layer];
+        let r1 = &out_rings[layer + 1];
+        for i in 0..n_out {
+            let ni = (i + 1) % n_out;
+            m.add_face(smallvec![r0[i], r0[ni], r1[ni]], op_id, Some("side"));
+            m.add_face(smallvec![r0[i], r1[ni], r1[i]], op_id, Some("side"));
+        }
+    }
+
+    let mut hole_bot: Option<Vec<usize>> = None;
+    let mut hole_top: Option<Vec<usize>> = None;
+    if let Some(ref hole) = bore_hole {
+        let n_in = hole.len();
+        let mut in_rings: Vec<Vec<usize>> = Vec::with_capacity(steps + 1);
+        for layer in 0..=steps {
+            let u = (layer as f64) / (steps as f64);
+            let z = -hz + height * u;
+            let ang = total_twist * (u - 0.5);
+            let mut ring = Vec::with_capacity(n_in);
+            for &pt in hole {
+                let (rx, ry) = rot2(pt, ang);
+                ring.push(m.add_vert(Vec3::new(rx, ry, z)));
+            }
+            in_rings.push(ring);
+        }
+        // Inner bore wall faces inward (reversed winding vs outer wall).
+        for layer in 0..steps {
+            let r0 = &in_rings[layer];
+            let r1 = &in_rings[layer + 1];
+            for i in 0..n_in {
+                let ni = (i + 1) % n_in;
+                m.add_face(smallvec![r0[i], r1[ni], r0[ni]], op_id, Some("bore"));
+                m.add_face(smallvec![r0[i], r1[i], r1[ni]], op_id, Some("bore"));
+            }
+        }
+        hole_bot = Some(in_rings[0].clone());
+        hole_top = Some(in_rings[steps].clone());
+    }
+
+    // Flat top & bottom end caps triangulated once (zero internal subdivision).
+    let hole_2d_cw: Vec<Vec<(f64, f64)>> = bore_hole
+        .as_ref()
+        .map(|h| {
+            let mut cw = h.clone();
+            if crate::curves::poly_area_2d(&cw) > 0.0 {
+                cw.reverse();
+            }
+            vec![cw]
+        })
+        .unwrap_or_default();
+
+    let bot_holes: Vec<crate::curves::HoleLoop2d> = match (&bore_hole, &hole_bot) {
+        (Some(h), Some(ids)) => {
+            let mut idx = ids.clone();
+            if crate::curves::poly_area_2d(h) > 0.0 {
+                idx.reverse();
+            }
+            vec![(hole_2d_cw[0].clone(), idx)]
+        }
+        _ => Vec::new(),
+    };
+    let top_holes: Vec<crate::curves::HoleLoop2d> = match (&bore_hole, &hole_top) {
+        (Some(h), Some(ids)) => {
+            let mut idx = ids.clone();
+            if crate::curves::poly_area_2d(h) > 0.0 {
+                idx.reverse();
+            }
+            vec![(hole_2d_cw[0].clone(), idx)]
+        }
+        _ => Vec::new(),
+    };
+
+    for [a, b, c] in crate::curves::triangulate_polygon_with_holes_2d(&profile, &out_rings[0], &bot_holes) {
+        m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
+    }
+    for [a, b, c] in crate::curves::triangulate_polygon_with_holes_2d(&profile, &out_rings[steps], &top_holes) {
+        m.add_face(smallvec![a, b, c], op_id, Some("top"));
+    }
+    m.ensure_outward_winding();
+    Ok(m)
 }
 
 /// A turn with cos(turn / 2) below this doubles back on itself: its miter would be over a million
@@ -3256,4 +3396,221 @@ pub fn make_facets(
         }
     }
     Ok(out)
+}
+
+/// Evaluate a weighted tensor-product NURBS surface patch and thicken it into a watertight
+/// solid shell via [`make_sheet`] (#759). Refines `u` and `v` independently against `tol`.
+#[expect(clippy::too_many_arguments, reason = "NURBS control grid, weights, degrees, chord tol, thickness, wrap_u")]
+pub fn make_nurbs_surface(
+    ctrl: &[Vec<Vec3>],
+    weights: Option<&[Vec<f64>]>,
+    degree_u: usize,
+    degree_v: usize,
+    tol: f64,
+    thickness: f64,
+    wrap_u: bool,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let nv = ctrl.len();
+    if nv < 2 {
+        return Err("nurbs_surface requires at least 2 control rows (v direction)".into());
+    }
+    let nu = ctrl[0].len();
+    let min_u = if wrap_u { 3 } else { 2 };
+    if nu < min_u {
+        return Err(format!("nurbs_surface requires at least {min_u} control columns (got {nu})"));
+    }
+    for (r, row) in ctrl.iter().enumerate() {
+        if row.len() != nu {
+            return Err(format!("nurbs_surface row {r} has {} points, expected {nu}", row.len()));
+        }
+        if row.iter().any(|p| !p.is_finite()) {
+            return Err("nurbs_surface control points must be finite".into());
+        }
+    }
+    if let Some(ws) = weights {
+        if ws.len() != nv || ws.iter().any(|r| r.len() != nu) {
+            return Err(format!(
+                "nurbs_surface weights must match control grid dimensions ({nv}x{nu})"
+            ));
+        }
+        if ws.iter().flatten().any(|&w| !w.is_finite() || w <= 0.0) {
+            return Err("nurbs_surface weights must be finite and > 0".into());
+        }
+    }
+    if !tol.is_finite() || tol <= 0.0 {
+        return Err(format!("nurbs_surface tol must be finite and > 0 (got {tol})"));
+    }
+
+    let pv = degree_v.clamp(1, (nv - 1).min(5));
+    let pu = degree_u.clamp(1, (nu - 1).min(5));
+
+    // Build effective u control grid (periodic wrap duplicates `pu` columns when `wrap_u=true`).
+    let nu_eff = if wrap_u { nu + pu } else { nu };
+    let clamped_knots = |n: usize, p: usize| -> Vec<f64> {
+        let m = n + p;
+        let internal = m - 2 * p;
+        (0..=m)
+            .map(|i| {
+                if i <= p {
+                    0.0
+                } else if i >= m - p {
+                    1.0
+                } else {
+                    (i - p) as f64 / internal.max(1) as f64
+                }
+            })
+            .collect()
+    };
+    let periodic_knots = |n_eff: usize, p: usize| -> Vec<f64> {
+        let m = n_eff + p;
+        (0..=m).map(|i| i as f64).collect()
+    };
+    let knots_v = clamped_knots(nv, pv);
+    let knots_u = if wrap_u {
+        periodic_knots(nu_eff, pu)
+    } else {
+        clamped_knots(nu_eff, pu)
+    };
+    let (u_min, u_max) = if wrap_u {
+        (knots_u[pu], knots_u[nu_eff])
+    } else {
+        (0.0, 1.0)
+    };
+
+    let bspline_basis = |n: usize, p: usize, knots: &[f64], t_raw: f64, t_hi: f64| -> Vec<f64> {
+        let t = if (t_raw - t_hi).abs() < 1e-13 {
+            t_hi - 1e-12 * (t_hi - knots[0]).abs().max(1.0)
+        } else {
+            t_raw
+        };
+        let mut basis = vec![0.0f64; n];
+        for i in 0..n {
+            if t >= knots[i] && t < knots[i + 1] {
+                basis[i] = 1.0;
+            }
+        }
+        for d in 1..=p {
+            let mut next = vec![0.0f64; n];
+            for i in 0..n {
+                let d1 = knots[i + d] - knots[i];
+                let t1 = if d1.abs() > 1e-12 { ((t - knots[i]) / d1) * basis[i] } else { 0.0 };
+                let t2 = if i + 1 < n {
+                    let d2 = knots[i + d + 1] - knots[i + 1];
+                    if d2.abs() > 1e-12 {
+                        ((knots[i + d + 1] - t) / d2) * basis[i + 1]
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                next[i] = t1 + t2;
+            }
+            basis = next;
+        }
+        basis
+    };
+
+    let eval_uv = |u_norm: f64, v_norm: f64| -> Vec3 {
+        let u = u_min + u_norm.clamp(0.0, 1.0) * (u_max - u_min);
+        let v = v_norm.clamp(0.0, 1.0);
+        let bu = bspline_basis(nu_eff, pu, &knots_u, u, u_max);
+        let bv = bspline_basis(nv, pv, &knots_v, v, 1.0);
+        let mut num = Vec3::ZERO;
+        let mut den = 0.0f64;
+        for (j, &bv_j) in bv.iter().enumerate() {
+            if bv_j == 0.0 {
+                continue;
+            }
+            for (i, &bu_i) in bu.iter().enumerate() {
+                if bu_i == 0.0 {
+                    continue;
+                }
+                let ci = i % nu;
+                let w = weights.map_or(1.0, |ws| ws[j][ci]);
+                let bw = bu_i * bv_j * w;
+                num += ctrl[j][ci] * bw;
+                den += bw;
+            }
+        }
+        if den.abs() > 1e-12 {
+            num * (1.0 / den)
+        } else {
+            ctrl[0][0]
+        }
+    };
+
+    // Independent adaptive chord-error refinement in u and v (degree 1 stays linear with 0 extra rows).
+    let init_u = if wrap_u { nu.max(6) } else if pu == 1 { nu - 1 } else { (nu - 1).max(2) };
+    let init_v = if pv == 1 { nv - 1 } else { (nv - 1).max(2) };
+    let mut us: Vec<f64> = (0..=init_u).map(|i| i as f64 / init_u as f64).collect();
+    let mut vs: Vec<f64> = (0..=init_v).map(|i| i as f64 / init_v as f64).collect();
+
+    const MAX_GRID_PTS: usize = 65_536;
+    for _ in 0..8 {
+        let mut changed = false;
+        if pu > 1 {
+            let mut next_us = Vec::with_capacity(us.len() * 2);
+            let probe_vs = [0.0, 0.25, 0.5, 0.75, 1.0];
+            for w in us.windows(2) {
+                next_us.push(w[0]);
+                let mid = 0.5 * (w[0] + w[1]);
+                let max_err = probe_vs
+                    .iter()
+                    .map(|&v| {
+                        let p0 = eval_uv(w[0], v);
+                        let p1 = eval_uv(w[1], v);
+                        let pm = eval_uv(mid, v);
+                        (pm - (p0 + p1) * 0.5).len()
+                    })
+                    .fold(0.0_f64, f64::max);
+                if max_err > tol && (next_us.len() + us.len()) * vs.len() < MAX_GRID_PTS {
+                    next_us.push(mid);
+                    changed = true;
+                }
+            }
+            if let Some(&last_u) = us.last() {
+                next_us.push(last_u);
+            }
+            us = next_us;
+        }
+        if pv > 1 {
+            let mut next_vs = Vec::with_capacity(vs.len() * 2);
+            let probe_us = [0.0, 0.25, 0.5, 0.75, 1.0];
+            for w in vs.windows(2) {
+                next_vs.push(w[0]);
+                let mid = 0.5 * (w[0] + w[1]);
+                let max_err = probe_us
+                    .iter()
+                    .map(|&u| {
+                        let p0 = eval_uv(u, w[0]);
+                        let p1 = eval_uv(u, w[1]);
+                        let pm = eval_uv(u, mid);
+                        (pm - (p0 + p1) * 0.5).len()
+                    })
+                    .fold(0.0_f64, f64::max);
+                if max_err > tol && us.len() * (next_vs.len() + vs.len()) < MAX_GRID_PTS {
+                    next_vs.push(mid);
+                    changed = true;
+                }
+            }
+            if let Some(&last_v) = vs.last() {
+                next_vs.push(last_v);
+            }
+            vs = next_vs;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    if wrap_u {
+        us.pop(); // Periodic seam: drop duplicate u = 1.0 column.
+    }
+    let grid: Vec<Vec<Vec3>> = vs
+        .iter()
+        .map(|&v| us.iter().map(|&u| eval_uv(u, v)).collect())
+        .collect();
+    make_sheet(&grid, thickness, wrap_u, op_id)
 }
