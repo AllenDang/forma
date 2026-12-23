@@ -74,7 +74,9 @@ pub use mesh::{
 pub use ops::{grid_on_faces, FaceGridOptions};
 pub use render::{BlueprintOptions, FitCalloutSpec, PreviewOptions, RenderMode};
 pub use repair::{repair_mesh, RepairOptions, RepairReport};
-pub use scene::{Observation, Scene, SceneError, SectionObservation};
+pub use scene::{
+    Observation, Scene, SceneCamera, SceneError, SceneLight, SceneLightKind, SectionObservation,
+};
 pub use sdf_blend::{smooth_boolean, SmoothBoolOp};
 pub use selector::{EdgeSelector, FaceSelector};
 pub use sketch2d::{

@@ -880,6 +880,8 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "cyl" | "cylinder" | "prism" => 4,
         "cone" | "frustum" => 4,
         "sphere" => 2,
+        "ellipsoid" => 5,
+        "capsule" => 4,
         "icosphere" => 2,
         "torus" => 3,
         "revolve" => 2,
@@ -898,6 +900,10 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "load_scene" | "load_solid" => 2,
         "load" | "import" => 3,
         "pivot" | "group" => 2,
+        "camera" => 4,
+        "light" => 5,
+        "sun" => 4,
+        "box_uv" => 2,
         "smooth" => 3,
         "flat" => 1,
         "between" => 2,
@@ -921,6 +927,8 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "union2d" | "cut2d" | "intersect2d" => 1,
         "extrude2d" => 2,
         "hull" => 0,
+        "merge" => 0,
+        "box_uv" => 1,
         "bevel" => 4,
         "shell" | "extrude" | "subsurf" | "subdiv" => 2,
         "inset" => 3,
@@ -1303,6 +1311,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
         "cone" | "frustum" => &["r0", "r_bot", "r_bottom", "r1", "r_top", "h", "height", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "sphere" => &["r", "radius", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
+        "ellipsoid" => &["rx", "ry", "rz", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
+        "capsule" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "icosphere" => &["r", "radius", "subdiv", "subdivisions", "level", "levels", "rot", "rotate", "at", "center", "z0"],
         "torus" => &["R", "major", "r", "minor", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"],
         "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
@@ -1327,6 +1337,11 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "rot", "rotate", "at", "center", "z0",
         ],
         "hull" => &["parts", "points", "pts", "rot", "rotate", "at", "center", "z0"],
+        "merge" => &["parts", "meshes", "rot", "rotate", "at", "center", "z0"],
+        "camera" => &["eye", "at", "pos", "target", "look_at", "up", "fov", "fov_deg", "znear", "zfar", "name"],
+        "light" => &["kind", "type", "at", "pos", "target", "look_at", "color", "intensity", "inner_cone", "outer_cone", "name"],
+        "sun" => &["at", "pos", "dir", "target", "color", "intensity", "name"],
+        "box_uv" => &["mesh", "part", "scale", "s"],
         "load_scene" => &["path", "yup", "frames"],
         "load_solid" => &["path", "yup"],
         "load" | "import" => &["path", "file", "yup", "union", "rot", "rotate", "at", "center", "z0"],
@@ -1352,6 +1367,8 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         }
         "repair" => &["weld_tol", "tol", "fill_holes", "fix_winding"],
         "hull" => &[],
+        "merge" => &[],
+        "box_uv" => &["scale", "s"],
         "fillet2d" => &["r", "radius", "segs", "segments"],
         "chamfer2d" => &["d", "dist", "distance"],
         "offset2d" => &["d", "delta", "dist", "join", "segs", "segments"],
@@ -1594,6 +1611,33 @@ fn parse_revolve_profile(val: &Val, ctx: &str) -> Result<Vec<(f64, f64)>, String
         }
     }
     Ok(out)
+}
+
+fn collect_merge_meshes(val: &Val, out: &mut Vec<PolyMesh>, ctx: &str) -> Result<(), String> {
+    match val {
+        Val::Mesh(m) => {
+            out.push((**m).clone());
+            Ok(())
+        }
+        Val::List(items) => {
+            for item in items {
+                collect_merge_meshes(item, out, ctx)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("{ctx}: merge() expects meshes or lists of meshes")),
+    }
+}
+
+fn merge_mesh_list(meshes: &[PolyMesh], ctx: &str) -> Result<PolyMesh, String> {
+    if meshes.is_empty() {
+        return Err(format!("{ctx}: merge() requires at least one mesh"));
+    }
+    let mut combined = meshes[0].clone();
+    for m in &meshes[1..] {
+        combined.append_mesh(m);
+    }
+    Ok(combined)
 }
 
 fn collect_hull_points(val: &Val, out: &mut Vec<Vec3>, ctx: &str) -> Result<(), String> {
@@ -2566,6 +2610,16 @@ impl<'a> Parser<'a> {
                     pipe_certs = Some((true, true));
                     pipe_checks = (None, None);
                     cur = Val::Mesh(Arc::new(h));
+                    continue;
+                }
+                if was_list && op_name == "merge" && pos_args.is_empty() && kw_args.is_empty() {
+                    let mut meshes = Vec::new();
+                    collect_merge_meshes(&cur, &mut meshes, &format!("line {line}: | merge()"))?;
+                    let merged = merge_mesh_list(&meshes, &format!("line {line}: | merge()"))?;
+                    first_pipe = false;
+                    pipe_certs = None;
+                    pipe_checks = (None, None);
+                    cur = Val::Mesh(Arc::new(merged));
                     continue;
                 }
                 let base = self.mesh_or_union(cur, &format!("line {line}: pipe into '{op_name}'"))?;
@@ -3861,6 +3915,130 @@ impl<'a> Parser<'a> {
                 }
                 return Ok(Val::Bool(true));
             }
+            "camera" => {
+                let eye = kw
+                    .get_any(&["eye", "at", "pos"])
+                    .or(pos.first())
+                    .map(|v| v.as_vec3(&ctx))
+                    .transpose()?
+                    .unwrap_or(Vec3::new(3.0, -4.0, 2.5));
+                let target = kw
+                    .get_any(&["target", "look_at"])
+                    .or(pos.get(1))
+                    .map(|v| v.as_vec3(&ctx))
+                    .transpose()?
+                    .unwrap_or(Vec3::ZERO);
+                let up = kw
+                    .get("up")
+                    .or(pos.get(2))
+                    .map(|v| v.as_vec3(&ctx))
+                    .transpose()?
+                    .unwrap_or(Vec3::Z);
+                let fov_deg = get_num_any(3, &["fov", "fov_deg"], Some(35.0))?;
+                if !fov_deg.is_finite() || !(1.0..179.0).contains(&fov_deg) {
+                    return Err(format!("{ctx}: fov must be in (1, 179) degrees (got {fov_deg})"));
+                }
+                let znear = kw
+                    .get("znear")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(0.01);
+                let zfar = kw.get("zfar").map(|v| v.as_num(&ctx)).transpose()?;
+                let cam_name = kw
+                    .get("name")
+                    .map(|v| v.as_str(&ctx).map(str::to_string))
+                    .transpose()?
+                    .unwrap_or_else(|| format!("camera_{}", self.scene.cameras().len()));
+                self.scene.add_camera(sculta_core::SceneCamera {
+                    name: cam_name,
+                    eye,
+                    target,
+                    up,
+                    fov_deg,
+                    znear,
+                    zfar,
+                });
+                return Ok(Val::Bool(true));
+            }
+            "light" | "sun" => {
+                let (kind, pos_shift) = if name == "sun" {
+                    (sculta_core::SceneLightKind::Directional, 0usize)
+                } else {
+                    let kind_str = kw
+                        .get_any(&["kind", "type"])
+                        .or(pos.first())
+                        .map(|v| v.as_str(&ctx))
+                        .transpose()?
+                        .unwrap_or("directional");
+                    let k = match kind_str.to_ascii_lowercase().as_str() {
+                        "directional" | "sun" | "dir" => sculta_core::SceneLightKind::Directional,
+                        "point" | "omni" => sculta_core::SceneLightKind::Point,
+                        "spot" => sculta_core::SceneLightKind::Spot,
+                        other => {
+                            return Err(format!(
+                                "{ctx}: unknown light kind '{other}' (expected directional, point, or spot)"
+                            ));
+                        }
+                    };
+                    let shifted = usize::from(kw.get_any(&["kind", "type"]).is_none() && !pos.is_empty());
+                    (k, shifted)
+                };
+                let lpos = kw
+                    .get_any(&["at", "pos", "dir"])
+                    .or(pos.get(pos_shift))
+                    .map(|v| v.as_vec3(&ctx))
+                    .transpose()?
+                    .unwrap_or(Vec3::new(4.0, -4.0, 6.0));
+                let target = kw
+                    .get_any(&["target", "look_at"])
+                    .or(pos.get(pos_shift + 1))
+                    .map(|v| v.as_vec3(&ctx))
+                    .transpose()?
+                    .unwrap_or(Vec3::ZERO);
+                let color = if let Some(cv) = kw.get("color").or(pos.get(pos_shift + 2)) {
+                    let v = cv.as_vec3(&ctx)?;
+                    [v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0), v.z.clamp(0.0, 1.0)]
+                } else {
+                    [1.0, 1.0, 1.0]
+                };
+                let intensity = kw
+                    .get("intensity")
+                    .or(pos.get(pos_shift + 3))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                if !intensity.is_finite() || intensity < 0.0 {
+                    return Err(format!("{ctx}: intensity must be finite and >= 0"));
+                }
+                let inner_cone_deg = kw
+                    .get("inner_cone")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(15.0)
+                    .clamp(0.0, 89.0);
+                let outer_cone_deg = kw
+                    .get("outer_cone")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(30.0)
+                    .clamp(inner_cone_deg + 0.1, 89.9);
+                let lname = kw
+                    .get("name")
+                    .map(|v| v.as_str(&ctx).map(str::to_string))
+                    .transpose()?
+                    .unwrap_or_else(|| format!("{}_{}", kind.as_str(), self.scene.lights().len()));
+                self.scene.add_light(sculta_core::SceneLight {
+                    name: lname,
+                    kind,
+                    color,
+                    intensity,
+                    pos: lpos,
+                    target,
+                    inner_cone_deg,
+                    outer_cone_deg,
+                });
+                return Ok(Val::Bool(true));
+            }
             "units" | "unit" => {
                 let name = pos.first().or(kw.get_any(&["unit", "name"]))
                     .ok_or(format!("{ctx}: missing unit name (m, cm, mm, um, in, ft)"))?
@@ -4179,7 +4357,7 @@ impl<'a> Parser<'a> {
             | "rot" | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial" | "mat" | "material"
             | "color" | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
-            | "unwrap" | "uv" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
+            | "unwrap" | "uv" | "box_uv" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
             | "bake_color" | "remesh" | "bisect" | "imprint" | "grid_on" | "pivot" | "intent" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
@@ -4801,6 +4979,42 @@ impl<'a> Parser<'a> {
                     teeth, module, h, pa, bore, helix, helix_steps, op_id,
                 )
                 .map_err(|e| format!("{ctx}: {e}"))?
+            }
+            "ellipsoid" => {
+                let rx = get_num(0, "rx", None)?;
+                let ry = get_num(1, "ry", Some(rx))?;
+                let rz = get_num(2, "rz", Some(ry))?;
+                let segs = whole_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, &ctx)?;
+                let default_rings = (segs / 2).clamp(12, 48) as f64;
+                let rings = whole_count(get_num(4, "rings", Some(default_rings))?, &ctx)?;
+                sculta_core::primitives::make_ellipsoid(rx, ry, rz, segs, rings, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
+            }
+            "capsule" => {
+                let r = get_num_any(0, &["r", "radius"], None)?;
+                let h = get_num_any(1, &["h", "height", "len", "length"], Some(1.0))?;
+                let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, &ctx)?;
+                let axis = kw
+                    .get("axis")
+                    .or(pos.get(3))
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or("z")
+                    .chars()
+                    .next()
+                    .unwrap_or('z');
+                sculta_core::primitives::make_capsule(r, h, segs, axis, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
+            }
+            "merge" => {
+                let mut meshes = Vec::new();
+                if let Some(v) = kw.get_any(&["parts", "meshes"]) {
+                    collect_merge_meshes(v, &mut meshes, &ctx)?;
+                }
+                for v in &pos {
+                    collect_merge_meshes(v, &mut meshes, &ctx)?;
+                }
+                merge_mesh_list(&meshes, &ctx)?
             }
             "hull" => {
                 let mut pts = Vec::new();
@@ -5852,6 +6066,18 @@ impl<'a> Parser<'a> {
         match op_name {
             "hull" => sculta_core::ops::convex_hull_points(&mesh.verts, op_id)
                 .map_err(|e| format!("{ctx}: {e}")),
+            "merge" => Ok(mesh),
+            "box_uv" => {
+                let scale = kw
+                    .get_any(&["scale", "s"])
+                    .or(pos.first())
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                sculta_core::uv::box_uv_project(&mut mesh, scale)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(mesh)
+            }
             "bevel" => {
                 let kw_sel = kw.get_any(&["edges", "select"]);
                 let sel_s = kw_sel

@@ -715,6 +715,7 @@ fn main() {
     let mut render_mode = sculta_core::RenderMode::Shaded;
     let mut render_aa = false;
     let mut camera_path = None;
+    let mut turntable_frames: Option<usize> = None;
     let mut preset_option = false;
     let mut in_file: Option<String> = None;
     let mut options_ended = false;
@@ -824,6 +825,20 @@ fn main() {
                     eprintln!("ERR: --camera requires a JSON file");
                     process::exit(2)
                 })));
+                i += 2;
+            }
+            "--turntable" if is_render_cmd => {
+                let raw = option_value(&args, i).unwrap_or_else(|| {
+                    eprintln!("ERR: --turntable requires a positive frame count (e.g. --turntable 36)");
+                    process::exit(2)
+                });
+                match raw.parse::<usize>() {
+                    Ok(n) if (1..=3600).contains(&n) => turntable_frames = Some(n),
+                    _ => {
+                        eprintln!("ERR: --turntable must be an integer in 1..=3600 (got '{raw}')");
+                        process::exit(2);
+                    }
+                }
                 i += 2;
             }
             "--size" => {
@@ -1009,8 +1024,8 @@ fn main() {
         }
     }
 
-    if is_render_cmd && render_paths.is_empty() {
-        eprintln!("ERR: `sculta render` requires `--out preview.png`");
+    if is_render_cmd && render_paths.is_empty() && turntable_frames.is_none() {
+        eprintln!("ERR: `sculta render` requires `--out preview.png` or `--turntable N`");
         process::exit(2);
     }
     if preset_option && camera_path.is_some() {
@@ -1021,8 +1036,10 @@ fn main() {
         eprintln!("ERR: `sculta draw` requires `--out blueprint.svg`");
         process::exit(2);
     }
-    for png in &render_paths {
-        require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
+    if turntable_frames.is_none() {
+        for png in &render_paths {
+            require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
+        }
     }
     for svg in &draw_paths {
         require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
@@ -1135,6 +1152,20 @@ fn main() {
                         fail_output(format!("{}: {err}", out.display()));
                     }
                 }
+            }
+            if let Some(frames) = turntable_frames {
+                let target_dir = out_paths
+                    .first()
+                    .or(render_paths.first())
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from("frames"));
+                if let Err(e) =
+                    camera::render_turntable(&scene, export_scene, frames, render_size, &target_dir)
+                {
+                    fail_output(format!("turntable render failed: {e}"));
+                }
+                out_paths.clear();
+                render_paths.clear();
             }
             for out in out_paths.iter().chain(render_paths.iter()) {
                 if out

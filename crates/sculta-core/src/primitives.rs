@@ -3614,3 +3614,84 @@ pub fn make_nurbs_surface(
         .collect();
     make_sheet(&grid, thickness, wrap_u, op_id)
 }
+
+/// Watertight triaxial ellipsoid with semi-axes `(rx, ry, rz)` (#822).
+pub fn make_ellipsoid(
+    rx: f64,
+    ry: f64,
+    rz: f64,
+    segs: usize,
+    rings: usize,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if !rx.is_finite() || rx <= 1e-9 || !ry.is_finite() || ry <= 1e-9 || !rz.is_finite() || rz <= 1e-9 {
+        return Err(format!(
+            "ellipsoid: semi-axes must be finite and > 0 (got rx={rx}, ry={ry}, rz={rz})"
+        ));
+    }
+    let mut m = make_sphere(1.0, segs, rings, op_id);
+    if (rx - ry).abs() > 1e-12 || (rx - rz).abs() > 1e-12 {
+        // Non-uniform scale invalidates analytic sphere surface metadata.
+        m.surfaces.clear();
+        for f in &mut m.faces {
+            f.surface = None;
+        }
+        for v in &mut m.verts {
+            v.x *= rx;
+            v.y *= ry;
+            v.z *= rz;
+        }
+    } else {
+        m = make_sphere(rx, segs, rings, op_id);
+    }
+    m.add_certificates(true, true);
+    Ok(m)
+}
+
+/// Watertight stadium capsule: cylinder of radius `r` and cylindrical body length `h` capped
+/// with hemispheres at both ends (`h == 0` collapses cleanly to a sphere) (#822).
+pub fn make_capsule(
+    r: f64,
+    h: f64,
+    segs: usize,
+    axis: char,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if !r.is_finite() || r <= 1e-9 {
+        return Err(format!("capsule: radius must be finite and > 0 (got {r})"));
+    }
+    if !h.is_finite() || h < 0.0 {
+        return Err(format!("capsule: cylindrical height h must be finite and >= 0 (got {h})"));
+    }
+    let segs = segs.clamp(6, 128);
+    let hemi_rings = (segs / 4).clamp(4, 24);
+    let mut m = if h <= 1e-9 {
+        make_sphere(r, segs, hemi_rings * 2, op_id)
+    } else {
+        let half_h = h * 0.5;
+        let mut prof: Vec<(f64, f64)> = Vec::with_capacity(hemi_rings * 2 + 2);
+        // Bottom hemisphere from south pole (-pi/2) to equator (0)
+        for i in 0..=hemi_rings {
+            let a = -0.5 * PI + 0.5 * PI * (i as f64) / (hemi_rings as f64);
+            let (s, c) = a.sin_cos();
+            let rad = if i == 0 { 0.0 } else { r * c };
+            prof.push((rad, -half_h + r * s));
+        }
+        // Top hemisphere from equator (0) to north pole (+pi/2)
+        for i in 0..=hemi_rings {
+            let a = 0.5 * PI * (i as f64) / (hemi_rings as f64);
+            let (s, c) = a.sin_cos();
+            let rad = if i == hemi_rings { 0.0 } else { r * c };
+            prof.push((rad, half_h + r * s));
+        }
+        make_revolve(&prof, segs, op_id)?
+    };
+    match axis {
+        'x' | 'X' => m.rotate_deg(0.0, 90.0, 0.0),
+        'y' | 'Y' => m.rotate_deg(-90.0, 0.0, 0.0),
+        'z' | 'Z' => {}
+        other => return Err(format!("capsule: invalid axis '{other}' (expected x, y, or z)")),
+    }
+    m.add_certificates(true, true);
+    Ok(m)
+}

@@ -3422,3 +3422,58 @@ pub fn indexed_islands(
     }
     Ok(islands)
 }
+
+/// Apply world-scale box / triplanar UV projection (#67).
+/// Projects each face onto its dominant world axis plane (`XY`, `YZ`, or `XZ`) scaled by `scale`
+/// (`scale=1.0` => 1 UV unit per model unit; Z stays vertical on side walls so horizontal courses align).
+pub fn box_uv_project(mesh: &mut PolyMesh, scale: f64) -> Result<(), String> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!("box_uv: scale must be finite and > 0 (got {scale})"));
+    }
+    if mesh.faces.is_empty() {
+        return Err("box_uv: empty mesh".into());
+    }
+    let verts = &mesh.verts;
+    for f in &mut mesh.faces {
+        let n = f.verts.len();
+        if n < 3 {
+            continue;
+        }
+        // Compute face normal via Newell's method for robust non-triangular planar polygons.
+        let mut norm = Vec3::ZERO;
+        for i in 0..n {
+            let a = verts[f.verts[i]];
+            let b = verts[f.verts[(i + 1) % n]];
+            norm.x += (a.y - b.y) * (a.z + b.z);
+            norm.y += (a.z - b.z) * (a.x + b.x);
+            norm.z += (a.x - b.x) * (a.y + b.y);
+        }
+        let ax = norm.x.abs();
+        let ay = norm.y.abs();
+        let az = norm.z.abs();
+        let mut uvs = Vec::with_capacity(n);
+        for &vi in &f.verts {
+            let p = verts[vi];
+            let (u, v) = if az >= ax && az >= ay {
+                if norm.z >= 0.0 {
+                    (p.x * scale, p.y * scale)
+                } else {
+                    (-p.x * scale, p.y * scale)
+                }
+            } else if ax >= ay {
+                if norm.x >= 0.0 {
+                    (p.y * scale, p.z * scale)
+                } else {
+                    (-p.y * scale, p.z * scale)
+                }
+            } else if norm.y >= 0.0 {
+                (-p.x * scale, p.z * scale)
+            } else {
+                (p.x * scale, p.z * scale)
+            };
+            uvs.push([u as f32, v as f32]);
+        }
+        f.uvs = uvs;
+    }
+    Ok(())
+}

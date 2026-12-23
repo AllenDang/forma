@@ -172,6 +172,49 @@ impl ContactMesh<'_> {
     }
 }
 
+/// Scene camera exported as a glTF 2.0 perspective camera node (#472).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneCamera {
+    pub name: String,
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub fov_deg: f64,
+    pub znear: f64,
+    pub zfar: Option<f64>,
+}
+
+/// Kind of punctual light exported via glTF `KHR_lights_punctual` (#472).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneLightKind {
+    Directional,
+    Point,
+    Spot,
+}
+
+impl SceneLightKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Directional => "directional",
+            Self::Point => "point",
+            Self::Spot => "spot",
+        }
+    }
+}
+
+/// Scene light exported via glTF 2.0 `KHR_lights_punctual` (#472).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneLight {
+    pub name: String,
+    pub kind: SceneLightKind,
+    pub color: [f64; 3],
+    pub intensity: f64,
+    pub pos: Vec3,
+    pub target: Vec3,
+    pub inner_cone_deg: f64,
+    pub outer_cone_deg: f64,
+}
+
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     boolean_approximate: bool,
@@ -186,6 +229,8 @@ struct SceneSnapshot {
     op_counter: u32,
     unit: Unit,
     export_settings: ExportSettings,
+    cameras: Vec<SceneCamera>,
+    lights: Vec<SceneLight>,
     /// Monotonic checkpoint save order (0 for undo/tx snapshots; >0 for saved checkpoints).
     saved_seq: u64,
 }
@@ -258,6 +303,8 @@ struct SceneMeta {
     section_reports: Vec<SectionObservation>,
     chord_tol: Option<f64>,
     chord_cap_exceeded: bool,
+    cameras: Vec<SceneCamera>,
+    lights: Vec<SceneLight>,
 }
 
 #[derive(Debug, Clone)]
@@ -1339,14 +1386,189 @@ impl Scene {
         }
     }
 
-    // The flag belongs to the scene history. Attaching it to a node would
-    // wrongly imply that we know which individual parts were affected.
+    /// Add a glTF 2.0 scene camera (#472).
+    pub fn add_camera(&mut self, cam: SceneCamera) {
+        self.meta.cameras.push(cam);
+    }
+
+    /// Add a glTF 2.0 `KHR_lights_punctual` scene light (#472).
+    pub fn add_light(&mut self, light: SceneLight) {
+        self.meta.lights.push(light);
+    }
+
+    /// Cameras attached to this scene.
+    pub fn cameras(&self) -> &[SceneCamera] {
+        &self.meta.cameras
+    }
+
+    /// Punctual lights attached to this scene.
+    pub fn lights(&self) -> &[SceneLight] {
+        &self.meta.lights
+    }
+
+    // Attach scene-level provenance (`boolean_approximate`) plus any scripted cameras
+    // and `KHR_lights_punctual` lights (#472) to an exported GLB.
     fn mark_approximate_glb(&self, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
-        if !self.boolean_approximate {
+        if !self.boolean_approximate
+            && self.meta.cameras.is_empty()
+            && self.meta.lights.is_empty()
+        {
             return Ok(bytes);
         }
+        let mpu = self.unit.meters_per_unit();
+        let to_yup = |p: Vec3| -> Vec3 { Vec3::new(p.x, p.z, -p.y) };
+        let look_quat_yup = |pos_zup: Vec3, target_zup: Vec3, up_zup: Vec3| -> [f64; 4] {
+            let p = to_yup(pos_zup);
+            let t = to_yup(target_zup);
+            let mut fwd = t - p;
+            if fwd.len_sq() < 1e-12 {
+                fwd = Vec3::new(0.0, 0.0, -1.0);
+            } else {
+                fwd = fwd.normalized();
+            }
+            // glTF cameras and punctual lights look down local -Z.
+            let z_ax = -fwd;
+            let mut up_v = to_yup(up_zup);
+            if up_v.len_sq() < 1e-12 || up_v.normalized().dot(z_ax).abs() > 0.999 {
+                up_v = if z_ax.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+            } else {
+                up_v = up_v.normalized();
+            }
+            let x_ax = up_v.cross(z_ax).normalized();
+            let y_ax = z_ax.cross(x_ax).normalized();
+            // Convert orthonormal basis columns [x_ax, y_ax, z_ax] to unit quaternion [x, y, z, w].
+            let m00 = x_ax.x;
+            let m01 = y_ax.x;
+            let m02 = z_ax.x;
+            let m10 = x_ax.y;
+            let m11 = y_ax.y;
+            let m12 = z_ax.y;
+            let m20 = x_ax.z;
+            let m21 = y_ax.z;
+            let m22 = z_ax.z;
+            let tr = m00 + m11 + m22;
+            let (qx, qy, qz, qw) = if tr > 0.0 {
+                let s = (tr + 1.0).sqrt() * 2.0;
+                ((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+            } else if m00 > m11 && m00 > m22 {
+                let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+                (0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+            } else if m11 > m22 {
+                let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+                ((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+            } else {
+                let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+                ((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+            };
+            let len = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt().max(1e-12);
+            [qx / len, qy / len, qz / len, qw / len]
+        };
+
         crate::export_opts::patch_glb_json(&bytes, |root| {
-            root["asset"]["extras"]["boolean_approximate"] = serde_json::Value::Bool(true);
+            if self.boolean_approximate {
+                root["asset"]["extras"]["boolean_approximate"] = serde_json::Value::Bool(true);
+            }
+            let mut extra_node_indices: Vec<usize> = Vec::new();
+            if !self.meta.cameras.is_empty() {
+                let cams_arr = root
+                    .as_object_mut()
+                    .and_then(|o| {
+                        o.entry("cameras")
+                            .or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut()
+                    });
+                let mut cam_indices = Vec::new();
+                if let Some(arr) = cams_arr {
+                    for cam in &self.meta.cameras {
+                        let idx = arr.len();
+                        let mut persp = serde_json::json!({
+                            "yfov": cam.fov_deg.to_radians(),
+                            "znear": (cam.znear * mpu).max(1e-4),
+                        });
+                        if let Some(zf) = cam.zfar {
+                            persp["zfar"] = serde_json::json!((zf * mpu).max(0.1));
+                        }
+                        arr.push(serde_json::json!({
+                            "name": cam.name,
+                            "type": "perspective",
+                            "perspective": persp,
+                        }));
+                        cam_indices.push((idx, cam));
+                    }
+                }
+                if let Some(nodes) = root.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+                    for (cam_idx, cam) in cam_indices {
+                        let p = to_yup(cam.eye) * mpu;
+                        let q = look_quat_yup(cam.eye, cam.target, cam.up);
+                        let nidx = nodes.len();
+                        nodes.push(serde_json::json!({
+                            "name": cam.name,
+                            "camera": cam_idx,
+                            "translation": [p.x, p.y, p.z],
+                            "rotation": q,
+                        }));
+                        extra_node_indices.push(nidx);
+                    }
+                }
+            }
+            if !self.meta.lights.is_empty() {
+                let mut light_defs = Vec::with_capacity(self.meta.lights.len());
+                for lt in &self.meta.lights {
+                    let mut entry = serde_json::json!({
+                        "name": lt.name,
+                        "type": lt.kind.as_str(),
+                        "color": lt.color,
+                        "intensity": lt.intensity,
+                    });
+                    if lt.kind == SceneLightKind::Spot {
+                        entry["spot"] = serde_json::json!({
+                            "innerConeAngle": lt.inner_cone_deg.to_radians(),
+                            "outerConeAngle": lt.outer_cone_deg.to_radians(),
+                        });
+                    }
+                    light_defs.push(entry);
+                }
+                if let Some(obj) = root.as_object_mut() {
+                    let exts = obj
+                        .entry("extensions")
+                        .or_insert_with(|| serde_json::json!({}));
+                    exts["KHR_lights_punctual"] = serde_json::json!({ "lights": light_defs });
+                    let used = obj
+                        .entry("extensionsUsed")
+                        .or_insert_with(|| serde_json::json!([]));
+                    if let Some(arr) = used.as_array_mut() {
+                        if !arr.iter().any(|v| v.as_str() == Some("KHR_lights_punctual")) {
+                            arr.push(serde_json::json!("KHR_lights_punctual"));
+                        }
+                    }
+                }
+                if let Some(nodes) = root.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+                    for (lidx, lt) in self.meta.lights.iter().enumerate() {
+                        let p = to_yup(lt.pos) * mpu;
+                        let q = look_quat_yup(lt.pos, lt.target, Vec3::Z);
+                        let nidx = nodes.len();
+                        nodes.push(serde_json::json!({
+                            "name": lt.name,
+                            "translation": [p.x, p.y, p.z],
+                            "rotation": q,
+                            "extensions": { "KHR_lights_punctual": { "light": lidx } },
+                        }));
+                        extra_node_indices.push(nidx);
+                    }
+                }
+            }
+            if !extra_node_indices.is_empty() {
+                if let Some(scene_nodes) = root
+                    .get_mut("scenes")
+                    .and_then(|v| v.get_mut(0))
+                    .and_then(|s| s.get_mut("nodes"))
+                    .and_then(|n| n.as_array_mut())
+                {
+                    for nidx in extra_node_indices {
+                        scene_nodes.push(serde_json::json!(nidx));
+                    }
+                }
+            }
         })
     }
 
@@ -1896,6 +2118,8 @@ impl Scene {
             op_counter: self.op_counter,
             unit: self.unit,
             export_settings: self.export_settings,
+            cameras: self.meta.cameras.clone(),
+            lights: self.meta.lights.clone(),
             saved_seq: 0,
         }
     }
@@ -1913,6 +2137,8 @@ impl Scene {
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
         self.export_settings = snap.export_settings;
+        self.meta.cameras = snap.cameras;
+        self.meta.lights = snap.lights;
     }
 
     /// Execute `f` inside an isolated transaction: commits on `Ok`, rolls back completely on `Err`.
