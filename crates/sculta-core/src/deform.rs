@@ -1144,18 +1144,13 @@ pub fn deform_simple(
         "taper" => {
             let k = factor.clamp(-0.95, 4.0);
             for v in &mut out.verts {
-                let rel = *v - c;
                 let u = match axis {
                     'x' | 'X' => (v.x - min_t) / span_t,
                     'y' | 'Y' => (v.y - min_t) / span_t,
                     _ => (v.z - min_t) / span_t,
                 };
                 let sc = (1.0 + k * u).max(0.05);
-                *v = match axis {
-                    'x' | 'X' => Vec3::new(v.x, c.y + rel.y * sc, c.z + rel.z * sc),
-                    'y' | 'Y' => Vec3::new(c.x + rel.x * sc, v.y, c.z + rel.z * sc),
-                    _ => Vec3::new(c.x + rel.x * sc, c.y + rel.y * sc, v.z),
-                };
+                *v = taper_point_about(*v, c, axis, sc);
             }
         }
         "bend" => {
@@ -1415,5 +1410,129 @@ pub fn deform_lattice(mesh: &PolyMesh, corners: &[Vec3; 8], op_id: u32) -> Resul
         *v = c0 * (1.0 - t) + c1 * t;
     }
     restore_deformed_shell_winding(&mut out, &pre_shells);
+    Ok(out)
+}
+
+#[inline]
+fn taper_point_about(p: Vec3, origin: Vec3, axis: char, scale: f64) -> Vec3 {
+    let rel = p - origin;
+    match axis {
+        'x' | 'X' => Vec3::new(p.x, origin.y + rel.y * scale, origin.z + rel.z * scale),
+        'y' | 'Y' => Vec3::new(origin.x + rel.x * scale, p.y, origin.z + rel.z * scale),
+        _ => Vec3::new(origin.x + rel.x * scale, origin.y + rel.y * scale, p.z),
+    }
+}
+
+/// Sample full-range tapered vertex positions about the local origin (`0, 0, 0`) in original
+/// vertex order without mutating topology (#894).
+///
+/// Follows Blender `MOD_simpledeform.cc` (`simpleDeform_taper`, GPL-2.0-or-later): transverse
+/// coordinates scale linearly with `scale = 1.0 + factor * (coord / span)` so unit scale occurs
+/// at axial coordinate zero. Rejects invalid axes, non-finite factors, zero axial span, and any
+/// vertex whose transverse scale becomes non-positive (`<= 0`).
+pub fn taper_positions(mesh: &PolyMesh, axis: char, factor: f64) -> Result<Vec<Vec3>, String> {
+    check_axis(axis)?;
+    if !factor.is_finite() {
+        return Err("taper_positions: factor must be finite".into());
+    }
+    if mesh.verts.is_empty() {
+        return Err("taper_positions: empty mesh".into());
+    }
+    let bb = mesh.aabb();
+    let sz = bb.size();
+    let span = match axis {
+        'x' | 'X' => sz.x,
+        'y' | 'Y' => sz.y,
+        _ => sz.z,
+    };
+    if !span.is_finite() || span <= 1e-12 {
+        return Err(format!(
+            "taper_positions: mesh has zero extent along axis '{axis}'"
+        ));
+    }
+    let mut out = Vec::with_capacity(mesh.verts.len());
+    for &p in &mesh.verts {
+        let coord = match axis {
+            'x' | 'X' => p.x,
+            'y' | 'Y' => p.y,
+            _ => p.z,
+        };
+        let scale = 1.0 + factor * (coord / span);
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(format!(
+                "taper_positions: factor {factor} reverses or collapses section (scale={scale})"
+            ));
+        }
+        out.push(taper_point_about(p, Vec3::ZERO, axis, scale));
+    }
+    Ok(out)
+}
+
+/// Propagation axes for [`wave_heights`] (#893).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaveMotion {
+    /// Planar wave travelling along X (`|p.x - origin.x|`).
+    X,
+    /// Planar wave travelling along Y (`|p.y - origin.y|`).
+    Y,
+    /// Circular/radial wave expanding from `origin` in the XY plane.
+    XY,
+}
+
+/// Sample signed single-precision truncated-Gaussian wave heights at `points` without modifying
+/// mesh topology (#893).
+///
+/// Uses the truncated Gaussian pulse from Blender `MOD_wave.cc` (`waveModifier_do`,
+/// GPL-2.0-or-later) with narrowness `1.5`, shifted by `offset` and zeroed at `|d| >= width`.
+/// When `repeat` is `true`, distances wrap symmetrically with period `2 * width`.
+pub fn wave_heights(
+    points: &[Vec3],
+    motion: WaveMotion,
+    origin: Vec3,
+    offset: f64,
+    width: f64,
+    height: f64,
+    repeat: bool,
+) -> Result<Vec<f32>, String> {
+    if !origin.is_finite() || !offset.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err("wave_heights: parameters must be finite".into());
+    }
+    let w = width as f32;
+    if w <= 0.0 {
+        return Err("wave_heights: width must be positive".into());
+    }
+    const NARROWNESS: f32 = 1.5;
+    let nw = NARROWNESS * w;
+    let edge_val = (-(nw * nw)).exp();
+    let h = height as f32;
+    let off = offset as f32;
+    let period = 2.0 * w;
+
+    let mut out = Vec::with_capacity(points.len());
+    for &p in points {
+        if !p.is_finite() {
+            return Err("wave_heights: input point is non-finite".into());
+        }
+        let dx = (p.x - origin.x) as f32;
+        let dy = (p.y - origin.y) as f32;
+        let dist = match motion {
+            WaveMotion::X => dx.abs(),
+            WaveMotion::Y => dy.abs(),
+            WaveMotion::XY => dx.hypot(dy),
+        };
+        let mut x = dist - off;
+        if repeat {
+            // Wrap symmetrically into [-w, w] with period 2*w.
+            let m = (x + w).rem_euclid(period) - w;
+            x = m;
+        }
+        if x.abs() >= w {
+            out.push(0.0);
+        } else {
+            let nx = NARROWNESS * x;
+            let pulse = (-(nx * nx)).exp() - edge_val;
+            out.push(h * pulse);
+        }
+    }
     Ok(out)
 }
