@@ -5136,6 +5136,113 @@ pub struct CornerSample {
     pub weights: [f64; 3],
 }
 
+impl CornerSample {
+    /// Interpolate a face-local per-corner attribute layer using this sample's barycentric
+    /// weights (#901). Exact corner hits (`weights == [1,0,0]` / `[0,1,0]` / `[0,0,1]`) return
+    /// the input attribute verbatim, preserving exact float bits (including `-0.0`).
+    pub fn interpolate<const N: usize>(&self, attrs: &[[f32; N]]) -> Option<[f32; N]> {
+        for &w in &self.weights {
+            if !w.is_finite() {
+                return None;
+            }
+        }
+        for &idx in &self.indices {
+            if idx >= attrs.len() {
+                return None;
+            }
+        }
+        for k in 0..3 {
+            if self.weights[k] == 1.0
+                && self.weights[(k + 1) % 3] == 0.0
+                && self.weights[(k + 2) % 3] == 0.0
+            {
+                let v = attrs[self.indices[k]];
+                if v.iter().all(|c| c.is_finite()) {
+                    return Some(v);
+                }
+                return None;
+            }
+        }
+        let mut out = [0.0f32; N];
+        for j in 0..N {
+            let mut sum = 0.0f64;
+            for k in 0..3 {
+                let c = attrs[self.indices[k]][j];
+                if !c.is_finite() {
+                    return None;
+                }
+                sum += f64::from(c) * self.weights[k];
+            }
+            let val = sum as f32;
+            if !val.is_finite() {
+                return None;
+            }
+            out[j] = val;
+        }
+        Some(out)
+    }
+
+    /// Interpolate and unit-normalize face-local authored corner normals (#901).
+    ///
+    /// Exact corner hits preserve input bit patterns (assuming unit input normals); cancelling
+    /// or zero-length weighted sums and missing corner indices return `None`.
+    pub fn interpolate_normal(&self, normals: &[[f32; 3]]) -> Option<[f32; 3]> {
+        for &w in &self.weights {
+            if !w.is_finite() {
+                return None;
+            }
+        }
+        for &idx in &self.indices {
+            if idx >= normals.len() {
+                return None;
+            }
+        }
+        for k in 0..3 {
+            if self.weights[k] == 1.0
+                && self.weights[(k + 1) % 3] == 0.0
+                && self.weights[(k + 2) % 3] == 0.0
+            {
+                let v = normals[self.indices[k]];
+                if !v.iter().all(|c| c.is_finite()) {
+                    return None;
+                }
+                let len = (f64::from(v[0]).powi(2)
+                    + f64::from(v[1]).powi(2)
+                    + f64::from(v[2]).powi(2))
+                .sqrt();
+                if !len.is_finite() || len <= 1e-12 {
+                    return None;
+                }
+                return Some(v);
+            }
+        }
+        let mut sum = [0.0f64; 3];
+        for k in 0..3 {
+            let n = normals[self.indices[k]];
+            for j in 0..3 {
+                if !n[j].is_finite() {
+                    return None;
+                }
+                sum[j] += f64::from(n[j]) * self.weights[k];
+            }
+        }
+        let len = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+        if !len.is_finite() || len <= 1e-12 {
+            return None;
+        }
+        let out = [
+            (sum[0] / len) as f32,
+            (sum[1] / len) as f32,
+            (sum[2] / len) as f32,
+        ];
+        if out.iter().all(|c| c.is_finite()) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
 /// Boolean operation returning each output face's originating operand face and retaining
 /// interpolated per-corner UVs for mapped source faces.
 ///

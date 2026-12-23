@@ -318,6 +318,52 @@ pub fn inset_faces(
     Ok(out)
 }
 
+/// Inset each selected face independently in source face order (#865).
+///
+/// Unlike [`inset_faces`], adjacent coplanar selected faces are NOT merged into a shared region;
+/// each selected face is replaced in-place by its rim quads followed by its inner face (retaining
+/// the source face's `lineage`). Unselected faces stay in their original relative order.
+pub fn inset_individual_faces(
+    mesh: &PolyMesh,
+    sel: &FaceSelector,
+    amount: f64,
+    depth: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let selected: Vec<usize> = sel.select(mesh);
+    if selected.is_empty() {
+        return Err("inset_individual_faces: face selector matched 0 faces".into());
+    }
+    if !amount.is_finite() || amount <= 0.0 {
+        return Err(format!(
+            "inset_individual_faces: amount must be a finite distance > 0 (got {amount})"
+        ));
+    }
+    if !depth.is_finite() {
+        return Err(format!(
+            "inset_individual_faces: depth must be finite (got {depth})"
+        ));
+    }
+    let sel_set: HashSet<usize> = selected.iter().copied().collect();
+    let mut out = PolyMesh::new();
+    out.verts = mesh.verts.clone();
+    out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
+    out.surfaces = mesh.surfaces.clone();
+
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if sel_set.contains(&fi) {
+            inset_single_face(mesh, &mut out, fi, amount, depth, op_id)?;
+        } else {
+            out.faces.push(f.clone());
+        }
+    }
+    out.compact_unused_verts();
+    out.ensure_outward_winding();
+    Ok(out)
+}
+
 fn inset_single_face(
     mesh: &PolyMesh,
     out: &mut PolyMesh,
