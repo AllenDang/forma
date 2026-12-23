@@ -138,6 +138,7 @@ fn unknown_command(cmd: &str) -> ! {
 }
 
 fn main() {
+    sculta_core::import::apply_env_import_limits();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
         print_help();
@@ -894,6 +895,34 @@ fn main() {
                     process::exit(2);
                 }
                 fs_import_root = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--max-faces" => {
+                let Some(raw) = option_value(&args, i) else {
+                    eprintln!("ERR: --max-faces requires a positive integer");
+                    process::exit(2);
+                };
+                match raw.parse::<usize>() {
+                    Ok(n) if n > 0 => sculta_core::import::set_import_limits(None, Some(n)),
+                    _ => {
+                        eprintln!("ERR: --max-faces must be a positive integer (got '{raw}')");
+                        process::exit(2);
+                    }
+                }
+                i += 2;
+            }
+            "--max-import-bytes" => {
+                let Some(raw) = option_value(&args, i) else {
+                    eprintln!("ERR: --max-import-bytes requires a positive integer");
+                    process::exit(2);
+                };
+                match raw.parse::<usize>() {
+                    Ok(n) if n > 0 => sculta_core::import::set_import_limits(Some(n), None),
+                    _ => {
+                        eprintln!("ERR: --max-import-bytes must be a positive integer (got '{raw}')");
+                        process::exit(2);
+                    }
+                }
                 i += 2;
             }
             "--critique" => {

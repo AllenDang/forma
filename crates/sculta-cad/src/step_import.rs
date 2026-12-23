@@ -19,7 +19,40 @@ use sculta_core::mesh::Material;
 use sculta_core::{PolyMesh, Scene, Unit};
 use serde::Serialize;
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
+use std::path::Path;
+
+/// Maximum STEP input payload accepted by [`inspect_step_bytes`] and [`import_step_bytes`] (32 MiB).
+pub const MAX_STEP_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum STEP Part 21 entities accepted in a single document.
+pub const MAX_STEP_ENTITIES: usize = 500_000;
+/// Maximum total tessellated output faces across all solids in a single STEP import.
+pub const MAX_STEP_OUTPUT_FACES: usize = 200_000;
+/// Maximum total tessellated output vertices across all solids in a single STEP import.
+pub const MAX_STEP_OUTPUT_VERTS: usize = 600_000;
+
+/// Read a STEP file from disk while enforcing [`MAX_STEP_BYTES`] before buffering it in memory.
+pub fn read_step_file_bounded(path: &Path) -> Result<Vec<u8>> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > MAX_STEP_BYTES as u64 {
+            return Err(CadError::StepParse(format!(
+                "STEP file '{}' exceeds max size ({MAX_STEP_BYTES} bytes)",
+                path.display()
+            )));
+        }
+    }
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STEP_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STEP_BYTES {
+        return Err(CadError::StepParse(format!(
+            "STEP file '{}' exceeds max size ({MAX_STEP_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
 
 /// RGB color extracted from STEP AP214 `COLOUR_RGB` / `STYLED_ITEM`.
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +155,11 @@ struct RawEntity {
 
 /// Inspect an ISO 10303-21 STEP file without tessellating geometry.
 pub fn inspect_step_bytes(bytes: &[u8]) -> Result<StepDocumentSummary> {
+    if bytes.len() > MAX_STEP_BYTES {
+        return Err(CadError::StepParse(format!(
+            "STEP input exceeds max size ({MAX_STEP_BYTES} bytes)"
+        )));
+    }
     let text = std::str::from_utf8(bytes)
         .map_err(|e| CadError::StepParse(format!("STEP input is not valid UTF-8: {e}")))?;
     let doc = ParsedStep::parse(text)?;
@@ -131,6 +169,11 @@ pub fn inspect_step_bytes(bytes: &[u8]) -> Result<StepDocumentSummary> {
 /// Import an ISO 10303-21 STEP file into a [`sculta_core::Scene`] with named parts, AP214 colors,
 /// declared model units, and preserved [`AnalyticSurface`] tags.
 pub fn import_step_bytes(bytes: &[u8]) -> Result<StepImportedScene> {
+    if bytes.len() > MAX_STEP_BYTES {
+        return Err(CadError::StepParse(format!(
+            "STEP input exceeds max size ({MAX_STEP_BYTES} bytes)"
+        )));
+    }
     let text = std::str::from_utf8(bytes)
         .map_err(|e| CadError::StepParse(format!("STEP input is not valid UTF-8: {e}")))?;
     let doc = ParsedStep::parse(text)?;
@@ -183,6 +226,11 @@ impl ParsedStep {
                 continue;
             };
             let rhs = rhs.trim();
+            if !entities.contains_key(&id) && entities.len() >= MAX_STEP_ENTITIES {
+                return Err(CadError::StepParse(format!(
+                    "STEP input exceeds max entity budget ({MAX_STEP_ENTITIES})"
+                )));
+            }
             if rhs.starts_with('(') {
                 entities.insert(
                     id,
@@ -313,8 +361,13 @@ impl ParsedStep {
                 continue;
             }
             let mut face_ids = Vec::new();
+            let mut seen_solid_faces: HashSet<usize> = HashSet::new();
             for (shell_id, _) in shells {
-                face_ids.extend(self.shell_faces(shell_id));
+                for fid in self.shell_faces(shell_id) {
+                    if seen_solid_faces.insert(fid) {
+                        face_ids.push(fid);
+                    }
+                }
             }
             let mut surfs: BTreeMap<String, usize> = BTreeMap::new();
             let mut curves: BTreeMap<String, usize> = BTreeMap::new();
@@ -377,6 +430,8 @@ impl ParsedStep {
         scene.unit = self.unit;
 
         let mut added = 0usize;
+        let mut total_faces = 0usize;
+        let mut total_verts = 0usize;
         for (&msb_id, ent) in &self.entities {
             if ent.kind != "MANIFOLD_SOLID_BREP" && ent.kind != "BREP_WITH_VOIDS" {
                 continue;
@@ -395,10 +450,29 @@ impl ParsedStep {
                 open_parts.push(name);
                 continue;
             }
-            let mesh = self.tessellate_solid(msb_id, &shells, &item_colors, skipped_faces)?;
+            let mesh = self.tessellate_solid(
+                msb_id,
+                &shells,
+                &item_colors,
+                skipped_faces,
+                total_faces,
+                total_verts,
+            )?;
             if mesh.faces.is_empty() {
                 open_parts.push(name);
                 continue;
+            }
+            total_faces = total_faces.saturating_add(mesh.faces.len());
+            total_verts = total_verts.saturating_add(mesh.verts.len());
+            if total_faces > MAX_STEP_OUTPUT_FACES {
+                return Err(CadError::StepParse(format!(
+                    "STEP import exceeds global output face budget ({MAX_STEP_OUTPUT_FACES})"
+                )));
+            }
+            if total_verts > MAX_STEP_OUTPUT_VERTS {
+                return Err(CadError::StepParse(format!(
+                    "STEP import exceeds global output vertex budget ({MAX_STEP_OUTPUT_VERTS})"
+                )));
             }
             if !scene.set_part(&name, mesh)?.is_valid_solid() {
                 open_parts.push(name);
@@ -413,6 +487,18 @@ impl ParsedStep {
                 {
                     if let Some(nurbs) = self.parse_nurbs_surface(id) {
                         let mesh = nurbs.tessellate(NurbsTessOptions::default())?;
+                        total_faces = total_faces.saturating_add(mesh.faces.len());
+                        total_verts = total_verts.saturating_add(mesh.verts.len());
+                        if total_faces > MAX_STEP_OUTPUT_FACES {
+                            return Err(CadError::StepParse(format!(
+                                "STEP import exceeds global output face budget ({MAX_STEP_OUTPUT_FACES})"
+                            )));
+                        }
+                        if total_verts > MAX_STEP_OUTPUT_VERTS {
+                            return Err(CadError::StepParse(format!(
+                                "STEP import exceeds global output vertex budget ({MAX_STEP_OUTPUT_VERTS})"
+                            )));
+                        }
                         scene.set_part(format!("nurbs_{id}"), mesh)?;
                         added += 1;
                     }
@@ -434,6 +520,8 @@ impl ParsedStep {
         shells: &[(usize, bool)],
         item_colors: &HashMap<usize, StepColor>,
         skipped_faces: &mut BTreeMap<String, usize>,
+        prior_faces: usize,
+        prior_verts: usize,
     ) -> Result<PolyMesh> {
         let mut mesh = PolyMesh::new();
         let mut mat_cache: HashMap<String, u16> = HashMap::new();
@@ -468,9 +556,13 @@ impl ParsedStep {
         }
 
         let mut fi_counter = 0u32;
+        let mut seen_shell_faces: HashSet<(usize, bool)> = HashSet::new();
         for &(shell_id, shell_orient) in shells {
             let face_ids = self.shell_faces(shell_id);
             for &fid in &face_ids {
+                if !seen_shell_faces.insert((fid, shell_orient)) {
+                    continue;
+                }
                 fi_counter += 1;
                 let Some((bounds, surf_id, raw_same_sense)) = self.parse_advanced_face(fid) else {
                     let kind = self
@@ -599,6 +691,16 @@ impl ParsedStep {
                     *skipped_faces
                         .entry(self.surface_kind_name(surf_id))
                         .or_insert(0) += 1;
+                }
+                if prior_faces.saturating_add(mesh.faces.len()) > MAX_STEP_OUTPUT_FACES {
+                    return Err(CadError::StepParse(format!(
+                        "STEP import exceeds global output face budget ({MAX_STEP_OUTPUT_FACES})"
+                    )));
+                }
+                if prior_verts.saturating_add(mesh.verts.len()) > MAX_STEP_OUTPUT_VERTS {
+                    return Err(CadError::StepParse(format!(
+                        "STEP import exceeds global output vertex budget ({MAX_STEP_OUTPUT_VERTS})"
+                    )));
                 }
             }
         }
@@ -739,16 +841,21 @@ impl ParsedStep {
     fn solid_shells(&self, ent: &RawEntity) -> Vec<(usize, bool)> {
         let parts = split_top_level(&ent.args);
         let mut shells = Vec::new();
+        let mut seen_shells: HashSet<(usize, bool)> = HashSet::new();
         if let Some(outer_ref) = parts.get(1).and_then(|s| parse_ref(s)) {
             if let Some(resolved) = self.resolve_shell_ref(outer_ref) {
-                shells.push(resolved);
+                if seen_shells.insert(resolved) {
+                    shells.push(resolved);
+                }
             }
         }
         if ent.kind == "BREP_WITH_VOIDS" {
             if let Some(voids_str) = parts.get(2) {
-                for vref in parse_ref_list(voids_str) {
+                for vref in parse_unique_ref_list(voids_str) {
                     if let Some(resolved) = self.resolve_shell_ref(vref) {
-                        shells.push(resolved);
+                        if seen_shells.insert(resolved) {
+                            shells.push(resolved);
+                        }
                     }
                 }
             }
@@ -764,7 +871,10 @@ impl ParsedStep {
             return Vec::new();
         };
         let parts = split_top_level(&ent.args);
-        parts.get(1).map(|s| parse_ref_list(s)).unwrap_or_default()
+        parts
+            .get(1)
+            .map(|s| parse_unique_ref_list(s))
+            .unwrap_or_default()
     }
 
     fn parse_advanced_face(&self, fid: usize) -> Option<ParsedAdvancedFace> {
@@ -776,7 +886,7 @@ impl ParsedStep {
         if parts.len() < 4 {
             return None;
         }
-        let bound_refs = parse_ref_list(parts[1]);
+        let bound_refs = parse_unique_ref_list(parts[1]);
         let mut bounds = Vec::with_capacity(bound_refs.len());
         for bid in bound_refs {
             let is_outer = self
@@ -806,7 +916,10 @@ impl ParsedStep {
             return Vec::new();
         }
         let lparts = split_top_level(&lent.args);
-        let oe_refs = lparts.get(1).map(|s| parse_ref_list(s)).unwrap_or_default();
+        let oe_refs = lparts
+            .get(1)
+            .map(|s| parse_unique_ref_list(s))
+            .unwrap_or_default();
         let mut edges = Vec::with_capacity(oe_refs.len());
         for oe_id in oe_refs {
             if let Some(oent) = self.entities.get(&oe_id) {
@@ -3731,6 +3844,24 @@ fn parse_ref_list(s: &str) -> Vec<usize> {
         .and_then(|x| x.strip_suffix(')'))
         .unwrap_or(s);
     inner.split(',').filter_map(parse_ref).collect()
+}
+
+/// Stream-deduplicate a STEP `#id` reference list while preserving first-seen order,
+/// preventing repeated references from amplifying work or memory (#911).
+fn parse_unique_ref_list(s: &str) -> Vec<usize> {
+    let inner = s
+        .trim()
+        .strip_prefix('(')
+        .and_then(|x| x.strip_suffix(')'))
+        .unwrap_or(s);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for id in inner.split(',').filter_map(parse_ref) {
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// Split a STEP Part 21 `COMPLEX` entity body `( REC1(...) REC2(...) ... )` into a map of

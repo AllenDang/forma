@@ -326,7 +326,7 @@ impl Scene {
             boolean_approximate: false,
             allow_fs_import: true,
             fs_import_root: None,
-            max_faces_per_part: 200_000,
+            max_faces_per_part: crate::import::max_import_faces(),
             max_statements: 4_096,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),

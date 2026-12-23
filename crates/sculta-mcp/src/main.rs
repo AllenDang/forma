@@ -975,7 +975,54 @@ fn start_inside_roots(roots: &[PathBuf], log_path: &mut Option<PathBuf>) -> Resu
 /// Meshes kept from earlier operations of the session.
 const OP_CACHE_BYTES: usize = 32 << 20;
 
+fn apply_mcp_limit_args() -> Result<(), String> {
+    sculta_core::import::apply_env_import_limits();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        if let Some(raw) = arg.strip_prefix("--max-faces=") {
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("--max-faces must be a positive integer (got '{raw}')"))?;
+            sculta_core::import::set_import_limits(None, Some(n));
+        } else if arg == "--max-faces" {
+            let raw = it
+                .next()
+                .ok_or_else(|| "--max-faces requires a positive integer".to_string())?;
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("--max-faces must be a positive integer (got '{raw}')"))?;
+            sculta_core::import::set_import_limits(None, Some(n));
+        } else if let Some(raw) = arg.strip_prefix("--max-import-bytes=") {
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("--max-import-bytes must be a positive integer (got '{raw}')"))?;
+            sculta_core::import::set_import_limits(Some(n), None);
+        } else if arg == "--max-import-bytes" {
+            let raw = it
+                .next()
+                .ok_or_else(|| "--max-import-bytes requires a positive integer".to_string())?;
+            let n = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("--max-import-bytes must be a positive integer (got '{raw}')"))?;
+            sculta_core::import::set_import_limits(Some(n), None);
+        }
+    }
+    Ok(())
+}
+
 fn main() {
+    if let Err(e) = apply_mcp_limit_args() {
+        eprintln!("ERR: {e}");
+        std::process::exit(2);
+    }
     let mut log_path = parse_log_path_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_LOG").ok());
     // A blank, bare or missing --root stops the server: dropping it would start with no limit.
     let roots = match parse_roots_from(std::env::args().skip(1), std::env::var("SCULTA_MCP_ROOT").ok()) {

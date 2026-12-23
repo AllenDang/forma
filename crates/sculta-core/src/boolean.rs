@@ -7423,8 +7423,8 @@ fn boolean_batch_owned_certified_inner(
     }
     // Partition tools into bounded, spatially compact pairwise-disjoint batches (keeps 4-hole
     // clusters tight for LocalPatch & root-AABB rejection instead of spanning opposite plate edges).
-    const MAX_BATCH_TOOLS: usize = 4;
-    const MAX_BATCH_FACES: usize = 256;
+    const MAX_BATCH_TOOLS: usize = 32;
+    const MAX_BATCH_FACES: usize = 2048;
     let target_bounds = acc.aabb();
     let target_scale = target_bounds.size().len().max(1e-6);
     let disj_eps = (1e-4_f64).min(1e-4 * target_scale);

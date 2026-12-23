@@ -696,3 +696,87 @@ part = _base | add(_front)
     assert!(text_cross.contains("MANIFOLD_SOLID_BREP"));
     assert!(!text_cross.contains("NaN"));
 }
+
+/// Regression for #911 (CWE-400): duplicate face / bound / oriented-edge references in a STEP
+/// shell must be deduplicated instead of amplified, and oversized STEP payloads must be rejected
+/// before parsing/tessellation.
+#[test]
+fn test_issue_911_step_dedup_and_budgets() {
+    use sculta_cad::step_import::MAX_STEP_BYTES;
+
+    // 1. 50,000 repeated references to one triangular ADVANCED_FACE in CLOSED_SHELL must
+    //    produce 1 triangle (not 50,000) and finish in milliseconds.
+    let repeated_faces = std::iter::repeat_n("#20", 50_000).collect::<Vec<_>>().join(",");
+    let repeated_bounds = std::iter::repeat_n("#19", 256).collect::<Vec<_>>().join(",");
+    let repeated_edges = "#16,#17,#18,#16,#17,#18";
+    let step = format!(
+        r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('rep'),'2;1');
+FILE_NAME('rep.step','2026-12-23',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=CARTESIAN_POINT('',(10.,0.,0.));
+#3=CARTESIAN_POINT('',(0.,10.,0.));
+#4=DIRECTION('',(0.,0.,1.));
+#5=DIRECTION('',(1.,0.,0.));
+#6=AXIS2_PLACEMENT_3D('',#1,#4,#5);
+#7=PLANE('',#6);
+#8=VERTEX_POINT('',#1);
+#9=VERTEX_POINT('',#2);
+#10=VERTEX_POINT('',#3);
+#11=VECTOR('',#5,1.);
+#12=LINE('',#1,#11);
+#13=EDGE_CURVE('',#8,#9,#12,.T.);
+#14=EDGE_CURVE('',#9,#10,#12,.T.);
+#15=EDGE_CURVE('',#10,#8,#12,.T.);
+#16=ORIENTED_EDGE('',*,*,#13,.T.);
+#17=ORIENTED_EDGE('',*,*,#14,.T.);
+#18=ORIENTED_EDGE('',*,*,#15,.T.);
+#19=FACE_OUTER_BOUND('',#21,.T.);
+#21=EDGE_LOOP('',({repeated_edges}));
+#20=ADVANCED_FACE('',({repeated_bounds}),#7,.T.);
+#22=CLOSED_SHELL('',({repeated_faces}));
+#23=MANIFOLD_SOLID_BREP('dup_test',#22);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    );
+
+    let t0 = std::time::Instant::now();
+    let summary = inspect_step_bytes(step.as_bytes()).expect("inspect dedup STEP");
+    assert_eq!(summary.solids.len(), 1);
+    assert_eq!(
+        summary.solids[0].face_count, 1,
+        "duplicate CLOSED_SHELL face refs must be deduplicated in summary"
+    );
+
+    let imported = import_step_bytes(step.as_bytes()).expect("import dedup STEP");
+    let elapsed = t0.elapsed();
+    let part = imported.scene.get_part("dup_test").expect("dup_test part");
+    assert_eq!(
+        part.faces.len(),
+        1,
+        "50,000 repeated face refs must tessellate to 1 face, got {}",
+        part.faces.len()
+    );
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "50,000 repeated face refs took {elapsed:?} (expected < 1s)"
+    );
+
+    // 2. Oversized payload (> MAX_STEP_BYTES) is rejected immediately before UTF-8 / parsing.
+    let huge = vec![b' '; MAX_STEP_BYTES + 1];
+    let err = inspect_step_bytes(&huge).expect_err("oversized inspect must fail");
+    assert!(
+        err.to_string().contains("exceeds max size"),
+        "unexpected error: {err}"
+    );
+    let err2 = import_step_bytes(&huge).expect_err("oversized import must fail");
+    assert!(
+        err2.to_string().contains("exceeds max size"),
+        "unexpected error: {err2}"
+    );
+}
