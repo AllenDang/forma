@@ -91,6 +91,154 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+const SPEC_RESOURCE_TOPICS: &[(&str, &str)] = &[
+    ("deform", "Deform, solidify, noise displacement, and smooth SDF booleans"),
+    ("curves", "2D sketches, 2D booleans, bezier/NURBS paths, and sweeps"),
+    ("uv", "Smooth normals, MikkTSpace/radial tangents, LSCM UVs, and vcolor"),
+    ("normals", "Smooth normals, tangents, UVs, and vertex color baking"),
+    ("remesh", "Voxel remesh, topology repair, plane bisect, and asset load"),
+    ("scene", "Multi-part hierarchy, assertions, lint intents, and instancing"),
+];
+
+fn prompts_list() -> Value {
+    json!([
+        {
+            "name": "print-ready-part",
+            "description": "Design and verify a watertight 3D-printable part in mm with wall-thickness, lint, and .3mf/.png output.",
+            "arguments": [
+                { "name": "part", "description": "Optional part description or name", "required": false }
+            ]
+        },
+        {
+            "name": "visual-review",
+            "description": "Inspect geometry invariants/features and render multi-angle quad, iso, and cutaway section previews.",
+            "arguments": [
+                { "name": "part", "description": "Optional target part name", "required": false }
+            ]
+        },
+        {
+            "name": "assembly-check",
+            "description": "Verify a multi-part assembly with clearance/grounded/connected assertions, full lint, and scene export.",
+            "arguments": [
+                { "name": "parts", "description": "Optional comma-separated part names", "required": false }
+            ]
+        }
+    ])
+}
+
+fn prompt_get(name: &str, args: &Value) -> Result<Value, String> {
+    let target = |key: &str, fallback: &str| -> String {
+        args.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    match name {
+        "print-ready-part" => {
+            let part = target("part", "the target part");
+            Ok(json!({
+                "description": "Build and verify a 3D-printable part in millimetres",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Design {part} in Sculta-Pipe using units(\"mm\"). Enforce strict=true, verify WT=ok NM=0 B=0 and wall thickness via inspect(part=..., lint=true), and export both a studio preview PNG and a .3mf file in one eval(out=[...]) call."
+                        )
+                    }
+                }]
+            }))
+        }
+        "visual-review" => {
+            let part = target("part", "the current scene");
+            Ok(json!({
+                "description": "Render diagnostic views and inspect invariants/features",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Inspect {part} with inspect(lint=true), render a quad shaded preview and a section cutaway (mode=\"section\") via export(paths=[...]), and verify dimensions, features, and visual symmetry before final export."
+                        )
+                    }
+                }]
+            }))
+        }
+        "assembly-check" => {
+            let parts = target("parts", "all named parts");
+            Ok(json!({
+                "description": "Audit multi-part assembly contacts, clearances, and scene export",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Verify {parts} as a multi-part assembly: check grounded(), connected(), and clearance() assertions, run inspect(lint=true) to confirm zero unintended PART_INTERSECTION or GRAZING_GAP findings, and export/render with scene=true."
+                        )
+                    }
+                }]
+            }))
+        }
+        _ => Err(format!(
+            "unknown prompt '{name}' (valid: print-ready-part, visual-review, assembly-check)"
+        )),
+    }
+}
+
+fn resources_list() -> Value {
+    let mut items = vec![json!({
+        "uri": "sculta://spec",
+        "name": "Sculta-Pipe compact specification",
+        "description": "Compact zero-shot Sculta-Pipe language reference",
+        "mimeType": "text/plain"
+    })];
+    for &(topic, desc) in SPEC_RESOURCE_TOPICS {
+        items.push(json!({
+            "uri": format!("sculta://spec/{topic}"),
+            "name": format!("Sculta-Pipe topic: {topic}"),
+            "description": desc,
+            "mimeType": "text/plain"
+        }));
+    }
+    Value::Array(items)
+}
+
+fn resource_read(uri: &str) -> Result<Value, String> {
+    if uri == "sculta://spec" {
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/plain",
+                "text": SPEC_PIPE
+            }]
+        }));
+    }
+    if let Some(topic) = uri.strip_prefix("sculta://spec/") {
+        if SPEC_RESOURCE_TOPICS.iter().any(|&(t, _)| t == topic) {
+            let text = spec_topic(topic)?;
+            return Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "text/plain",
+                    "text": text
+                }]
+            }));
+        }
+    }
+    let mut valid: Vec<String> = vec!["sculta://spec".into()];
+    valid.extend(
+        SPEC_RESOURCE_TOPICS
+            .iter()
+            .map(|&(t, _)| format!("sculta://spec/{t}")),
+    );
+    Err(format!(
+        "unknown resource URI '{uri}' (valid: {})",
+        valid.join(", ")
+    ))
+}
+
 fn tools_schema() -> Value {
     json!([
         {
@@ -905,7 +1053,7 @@ fn main() {
                 "id": id,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
+                    "capabilities": { "tools": {}, "prompts": {}, "resources": {} },
                     "serverInfo": { "name": "sculta-mcp", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
@@ -915,6 +1063,41 @@ fn main() {
                 "id": id,
                 "result": { "tools": tools_schema() }
             }),
+            "prompts/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "prompts": prompts_list() }
+            }),
+            "prompts/get" => {
+                let params = req.get("params").cloned().unwrap_or(json!({}));
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                match prompt_get(name, &args) {
+                    Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+                    Err(msg) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": msg }
+                    }),
+                }
+            }
+            "resources/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "resources": resources_list() }
+            }),
+            "resources/read" => {
+                let params = req.get("params").cloned().unwrap_or(json!({}));
+                let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+                match resource_read(uri) {
+                    Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+                    Err(msg) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": msg }
+                    }),
+                }
+            }
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or(json!({}));
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -987,6 +1170,56 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_757_mcp_prompts_and_resources_zero_extra_tool_tokens() {
+        // tools/list stays at exactly 4 tools.
+        assert_eq!(tools_schema().as_array().unwrap().len(), 4);
+
+        let prompts = prompts_list();
+        let pnames: Vec<&str> = prompts
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(pnames, ["print-ready-part", "visual-review", "assembly-check"]);
+
+        let got = prompt_get("print-ready-part", &json!({ "part": "bracket" })).unwrap();
+        assert!(got["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("bracket"));
+        let bad_p = prompt_get("nope", &json!({})).unwrap_err();
+        assert!(bad_p.contains("print-ready-part") && bad_p.contains("assembly-check"));
+
+        let res = resources_list();
+        let uris: Vec<&str> = res
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get("uri").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            uris,
+            [
+                "sculta://spec",
+                "sculta://spec/deform",
+                "sculta://spec/curves",
+                "sculta://spec/uv",
+                "sculta://spec/normals",
+                "sculta://spec/remesh",
+                "sculta://spec/scene",
+            ]
+        );
+        for uri in uris {
+            let body = resource_read(uri).unwrap();
+            assert_eq!(body["contents"][0]["uri"], uri);
+            assert!(!body["contents"][0]["text"].as_str().unwrap().is_empty());
+        }
+        let bad_u = resource_read("sculta://spec/bogus").unwrap_err();
+        assert!(bad_u.contains("sculta://spec/deform"));
+    }
 
     #[test]
     fn issue_490_mcp_reports_perturbed_boolean() {

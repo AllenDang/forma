@@ -47,6 +47,7 @@ fn command_usage(cmd: &str) -> Option<String> {
         "convert" => "[--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]".into(),
         "ledger" => "[--json] [--schema-tokens N] [--skill-file FILE]... [--transcript FILE]... [--vision-tokens-per-image N] [session.jsonl|-]".into(),
         "spec" => "[--dialect|-d pipe|compact] [--topic|-t TOPIC | TOPIC] [--gbnf]".into(),
+        "doctor" => "[--json]".into(),
         "version" => return Some("sculta version | sculta --version | sculta -V".into()),
         _ => return None,
     };
@@ -57,7 +58,8 @@ fn print_help() {
     let general_gap = LintOptions::for_profile(LintProfile::General).grazing_ratio;
     let mechanical_gap = LintOptions::for_profile(LintProfile::Mechanical).grazing_ratio;
     let usage = [
-        "eval", "lint", "render", "draw", "inspect", "convert", "ledger", "spec", "version",
+        "eval", "lint", "render", "draw", "inspect", "convert", "ledger", "spec", "doctor",
+        "version",
     ]
     .iter()
     .filter_map(|cmd| command_usage(cmd))
@@ -163,6 +165,148 @@ fn main() {
     match cmd {
         "version" | "--version" | "-V" => {
             write_stdout_line(&format!("sculta {VERSION}"));
+            return;
+        }
+        "doctor" => {
+            let mut as_json = false;
+            for arg in args.iter().skip(1) {
+                match arg.as_str() {
+                    "--json" => as_json = true,
+                    other => {
+                        eprintln!(
+                            "ERR: unknown argument '{other}' for `sculta doctor`. Usage: sculta doctor [--json]"
+                        );
+                        process::exit(2);
+                    }
+                }
+            }
+            let exe_path = std::env::current_exe().ok();
+            let probe_tool = |bin: &str| -> Option<String> {
+                std::process::Command::new(bin)
+                    .arg("--version")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            let node_ver = probe_tool("node");
+            let npm_ver = probe_tool("npm");
+
+            let mut wasm_path: Option<PathBuf> = None;
+            let mut candidates = Vec::new();
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("wasm").join("sculta.wasm"));
+            }
+            if let Some(ref exe) = exe_path {
+                for anc in exe.ancestors().take(4) {
+                    candidates.push(anc.join("wasm").join("sculta.wasm"));
+                }
+            }
+            for cand in candidates {
+                if cand.is_file() {
+                    wasm_path = Some(cand);
+                    break;
+                }
+            }
+            let wasm_size = wasm_path
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len());
+
+            let env_root = std::env::var("SCULTA_MCP_ROOT");
+            let (mcp_root_ok, mcp_root_status, mcp_roots, mcp_root_err) = match env_root {
+                Err(std::env::VarError::NotPresent) => {
+                    (true, "unrestricted", Vec::<String>::new(), None)
+                }
+                Err(std::env::VarError::NotUnicode(_)) => (
+                    false,
+                    "error",
+                    Vec::new(),
+                    Some("SCULTA_MCP_ROOT is not valid UTF-8".into()),
+                ),
+                Ok(ref raw) if raw.is_empty() => {
+                    (true, "unrestricted", Vec::<String>::new(), None)
+                }
+                Ok(raw) => match sculta_core::fs_roots::parse_roots_from(
+                    std::iter::empty::<&str>(),
+                    Some(raw),
+                ) {
+                    Ok(roots) => (
+                        true,
+                        "ok",
+                        roots.into_iter().map(|p| p.display().to_string()).collect(),
+                        None,
+                    ),
+                    Err(e) => (false, "error", Vec::new(), Some(e)),
+                },
+            };
+
+            let ok = mcp_root_ok;
+            if as_json {
+                let payload = serde_json::json!({
+                    "ok": ok,
+                    "cli": {
+                        "version": VERSION,
+                        "os": std::env::consts::OS,
+                        "arch": std::env::consts::ARCH,
+                        "exe": exe_path.as_ref().map(|p| p.display().to_string()),
+                    },
+                    "wasm": {
+                        "present": wasm_path.is_some(),
+                        "path": wasm_path.as_ref().map(|p| p.display().to_string()),
+                        "size_bytes": wasm_size,
+                    },
+                    "node": {
+                        "present": node_ver.is_some(),
+                        "version": node_ver,
+                    },
+                    "npm": {
+                        "present": npm_ver.is_some(),
+                        "version": npm_ver,
+                    },
+                    "mcp_root": {
+                        "status": mcp_root_status,
+                        "roots": mcp_roots,
+                        "error": mcp_root_err,
+                    }
+                });
+                write_stdout_line(&payload.to_string());
+            } else {
+                write_stdout_line(&format!(
+                    "sculta doctor ({VERSION} {}-{})",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ));
+                if let (Some(p), Some(sz)) = (&wasm_path, wasm_size) {
+                    write_stdout_line(&format!(
+                        "  wasm:     present ({} bytes at {})",
+                        sz,
+                        p.display()
+                    ));
+                } else {
+                    write_stdout_line("  wasm:     not found (optional)");
+                }
+                write_stdout_line(&format!(
+                    "  node:     {}",
+                    node_ver.as_deref().unwrap_or("not found (optional)")
+                ));
+                write_stdout_line(&format!(
+                    "  npm:      {}",
+                    npm_ver.as_deref().unwrap_or("not found (optional)")
+                ));
+                if let Some(ref err) = mcp_root_err {
+                    write_stdout_line(&format!("  mcp_root: ERROR ({err})"));
+                } else if mcp_roots.is_empty() {
+                    write_stdout_line("  mcp_root: unrestricted (SCULTA_MCP_ROOT unset)");
+                } else {
+                    write_stdout_line(&format!("  mcp_root: ok ({})", mcp_roots.join(", ")));
+                }
+                write_stdout_line(if ok { "OK" } else { "ERR: doctor check failed" });
+            }
+            if !ok {
+                process::exit(1);
+            }
             return;
         }
         "spec" => {
