@@ -6,6 +6,7 @@ pub mod fits;
 pub mod mcp;
 pub mod nurbs;
 pub mod params;
+pub mod sketch_solver;
 pub mod spatial;
 pub mod step_import;
 
@@ -21,6 +22,10 @@ pub use nurbs::{NurbsSurface, NurbsTessOptions};
 pub use params::{
     apply_param_overrides, diff_params, eval_with_params, eval_with_params_with_roots,
     extract_params, ParamDelta, ParamEvalResult, ParamSchema, ParamSpec,
+};
+pub use sketch_solver::{
+    solve_sketch, EntityRef, SketchConstraint, SketchEntity, SketchSolveResult, SketchSpec,
+    SketchStatus,
 };
 pub use spatial::{
     probe_mesh_surface, probe_scene_surface, verify_anchors, AnchorCheckResult, AnchorStatus,

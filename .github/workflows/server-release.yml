@@ -19,9 +19,11 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             arch: x86_64
+            deb_arch: amd64
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
             arch: aarch64
+            deb_arch: arm64
             os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -51,7 +53,24 @@ jobs:
           chmod +x dist/sandbox/sculta
           (cd dist/sandbox && zip -9 "../../sculta-sandbox-linux-${{ matrix.arch }}.zip" sculta sculta.py SKILL.md)
 
-          sha256sum sculta-*.tar.gz sculta-sandbox-*.zip > "sculta-linux-${{ matrix.arch }}-musl.sha256"
+          # Debian/Ubuntu .deb package (#43)
+          pkg_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1 | tr '-' '~')"
+          deb_root="dist/deb_pkg"
+          mkdir -p "$deb_root/DEBIAN" "$deb_root/usr/bin"
+          install -m 0755 "$out/sculta" "$deb_root/usr/bin/sculta"
+          install -m 0755 "$out/sculta-mcp" "$deb_root/usr/bin/sculta-mcp"
+          cat > "$deb_root/DEBIAN/control" <<EOF
+Package: sculta
+Version: ${pkg_ver}
+Section: graphics
+Priority: optional
+Architecture: ${{ matrix.deb_arch }}
+Maintainer: Sculta Maintainers <https://github.com/wrong-nebula/sculta>
+Description: Pure-Rust headless 3D polyhedral modeling engine and MCP server
+EOF
+          dpkg-deb --build "$deb_root" "sculta_${pkg_ver}_${{ matrix.deb_arch }}.deb"
+
+          sha256sum sculta-*.tar.gz sculta-sandbox-*.zip sculta_*.deb > "sculta-linux-${{ matrix.arch }}-musl.sha256"
 
       - name: Smoke test static binaries & offline sandbox kit
         run: |
@@ -83,6 +102,7 @@ jobs:
             sculta-linux-${{ matrix.arch }}-musl.tar.gz
             sculta-server-linux-${{ matrix.arch }}-musl.tar.gz
             sculta-sandbox-linux-*.zip
+            sculta_*.deb
             sculta-linux-*.sha256
 
       - name: Attach static binaries to GitHub Release
@@ -93,4 +113,5 @@ jobs:
             sculta-linux-${{ matrix.arch }}-musl.tar.gz
             sculta-server-linux-${{ matrix.arch }}-musl.tar.gz
             sculta-sandbox-linux-*.zip
+            sculta_*.deb
             sculta-linux-*.sha256

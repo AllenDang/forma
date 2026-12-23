@@ -120,6 +120,18 @@ pub fn tools_list_json() -> Value {
                 },
                 "required": ["input"]
             }
+        },
+        {
+            "name": "cad_solve_sketch",
+            "description": "Solve a dimensioned 2D parametric sketch (points, circles, rects + geometric/distance/symmetry/tangency constraints), returning solved coordinates, remaining degrees of freedom, reference dimensions, or conflicting constraint names.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entities": { "type": "array", "items": { "type": "object" } },
+                    "constraints": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["entities", "constraints"]
+            }
         }
     ])
 }
@@ -374,6 +386,7 @@ fn dispatch_tool(
         "cad_iso_fit" => tool_iso_fit(args),
         "cad_params" => tool_params(args, roots),
         "cad_probe" => tool_probe(args, roots),
+        "cad_solve_sketch" => tool_solve_sketch(args),
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -593,6 +606,13 @@ fn tool_probe(args: &Value, roots: &[PathBuf]) -> std::result::Result<Value, Str
         }
     };
     serde_json::to_value(hit).map_err(|e| e.to_string())
+}
+
+fn tool_solve_sketch(args: &Value) -> std::result::Result<Value, String> {
+    let spec: crate::sketch_solver::SketchSpec =
+        serde_json::from_value(args.clone()).map_err(|e| format!("invalid sketch spec: {e}"))?;
+    let res = crate::sketch_solver::solve_sketch(&spec).map_err(|e| e.to_string())?;
+    serde_json::to_value(res).map_err(|e| e.to_string())
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a str, String> {
