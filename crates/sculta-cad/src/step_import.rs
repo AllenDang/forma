@@ -308,10 +308,14 @@ impl ParsedStep {
                 .map(|s| unquote_step(s))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("solid_{id}"));
-            let Some(shell_id) = parts.get(1).and_then(|s| parse_ref(s)) else {
+            let shells = self.solid_shells(ent);
+            if shells.is_empty() {
                 continue;
-            };
-            let face_ids = self.shell_faces(shell_id);
+            }
+            let mut face_ids = Vec::new();
+            for (shell_id, _) in shells {
+                face_ids.extend(self.shell_faces(shell_id));
+            }
             let mut surfs: BTreeMap<String, usize> = BTreeMap::new();
             let mut curves: BTreeMap<String, usize> = BTreeMap::new();
             let mut seen_edges: HashMap<usize, ()> = HashMap::new();
@@ -386,11 +390,12 @@ impl ParsedStep {
             if scene.get_part(&name).is_ok() {
                 name = format!("{name}_{msb_id}");
             }
-            let Some(shell_id) = parts.get(1).and_then(|s| parse_ref(s)) else {
+            let shells = self.solid_shells(ent);
+            if shells.is_empty() {
                 open_parts.push(name);
                 continue;
-            };
-            let mesh = self.tessellate_solid(msb_id, shell_id, &item_colors, skipped_faces)?;
+            }
+            let mesh = self.tessellate_solid(msb_id, &shells, &item_colors, skipped_faces)?;
             if mesh.faces.is_empty() {
                 open_parts.push(name);
                 continue;
@@ -426,7 +431,7 @@ impl ParsedStep {
     fn tessellate_solid(
         &self,
         msb_id: usize,
-        shell_id: usize,
+        shells: &[(usize, bool)],
         item_colors: &HashMap<usize, StepColor>,
         skipped_faces: &mut BTreeMap<String, usize>,
     ) -> Result<PolyMesh> {
@@ -462,113 +467,139 @@ impl ParsedStep {
             let _ = get_mat(&mut mesh, Some(sc));
         }
 
-        let face_ids = self.shell_faces(shell_id);
-        for (fi_idx, &fid) in face_ids.iter().enumerate() {
-            let Some((bounds, surf_id, same_sense)) = self.parse_advanced_face(fid) else {
-                let kind = self
-                    .entities
-                    .get(&fid)
-                    .map_or("Unknown", |e| e.kind.as_str());
-                *skipped_faces.entry(kind.to_string()).or_insert(0) += 1;
-                continue;
-            };
-            let faces_before = mesh.faces.len();
-            let mat_id = get_mat(&mut mesh, item_colors.get(&fid).or(solid_color));
-            let op_id = (fi_idx as u32) + 1;
-
-            if let Some(surf) = self.parse_analytic_surface(surf_id) {
-                let s_id = mesh.add_surface(surf);
-                let sr = SurfaceRef::new(s_id, same_sense);
-                let loops = self.collect_face_loops(&bounds);
-                let band = |tag| StepBand {
-                    sr,
-                    mat_id,
-                    op_id,
-                    tag,
+        let mut fi_counter = 0u32;
+        for &(shell_id, shell_orient) in shells {
+            let face_ids = self.shell_faces(shell_id);
+            for &fid in &face_ids {
+                fi_counter += 1;
+                let Some((bounds, surf_id, raw_same_sense)) = self.parse_advanced_face(fid) else {
+                    let kind = self
+                        .entities
+                        .get(&fid)
+                        .map_or("Unknown", |e| e.kind.as_str());
+                    *skipped_faces.entry(kind.to_string()).or_insert(0) += 1;
+                    continue;
                 };
-                match surf {
-                    AnalyticSurface::Plane { origin, normal, .. } => {
-                        let eff_n = if same_sense { normal } else { -normal };
-                        tessellate_planar_face(&mut mesh, origin, eff_n, &loops, sr, mat_id, op_id);
-                    }
-                    AnalyticSurface::Cylinder {
-                        origin,
-                        axis,
-                        radius,
-                        ..
-                    } => {
-                        tessellate_cylinder_face(
-                            &mut mesh,
+                let same_sense = raw_same_sense == shell_orient;
+                let faces_before = mesh.faces.len();
+                let mat_id = get_mat(&mut mesh, item_colors.get(&fid).or(solid_color));
+                let op_id = fi_counter;
+
+                if let Some(surf) = self.parse_analytic_surface(surf_id) {
+                    let s_id = mesh.add_surface(surf);
+                    let sr = SurfaceRef::new(s_id, same_sense);
+                    let loops = self.collect_face_loops(&bounds);
+                    let band = |tag| StepBand {
+                        sr,
+                        mat_id,
+                        op_id,
+                        tag,
+                    };
+                    match surf {
+                        AnalyticSurface::Plane { origin, normal, .. } => {
+                            let eff_n = if same_sense { normal } else { -normal };
+                            tessellate_planar_face(
+                                &mut mesh, origin, eff_n, &loops, sr, mat_id, op_id,
+                            );
+                        }
+                        AnalyticSurface::Cylinder {
                             origin,
                             axis,
                             radius,
-                            &loops,
-                            band("step_cyl"),
-                        );
-                    }
-                    AnalyticSurface::Cone {
-                        origin,
-                        axis,
-                        base_radius,
-                        semi_angle,
-                        ..
-                    } => {
-                        tessellate_cone_face(
-                            &mut mesh,
+                            ..
+                        } => {
+                            tessellate_cylinder_face(
+                                &mut mesh,
+                                origin,
+                                axis,
+                                radius,
+                                &loops,
+                                band("step_cyl"),
+                            );
+                        }
+                        AnalyticSurface::Cone {
                             origin,
                             axis,
                             base_radius,
                             semi_angle,
-                            &loops,
-                            band("step_cone"),
-                        );
-                    }
-                    AnalyticSurface::Sphere {
-                        center,
-                        axis,
-                        ref_dir,
-                        radius,
-                    } => {
-                        tessellate_sphere_face(
-                            &mut mesh,
+                            ..
+                        } => {
+                            tessellate_cone_face(
+                                &mut mesh,
+                                origin,
+                                axis,
+                                base_radius,
+                                semi_angle,
+                                &loops,
+                                band("step_cone"),
+                            );
+                        }
+                        AnalyticSurface::Sphere {
                             center,
                             axis,
                             ref_dir,
                             radius,
-                            &loops,
-                            band("step_sphere"),
-                        );
-                    }
-                    AnalyticSurface::Torus {
-                        center,
-                        axis,
-                        ref_dir,
-                        major_radius,
-                        minor_radius,
-                    } => {
-                        tessellate_torus_face(
-                            &mut mesh,
+                        } => {
+                            tessellate_sphere_face(
+                                &mut mesh,
+                                center,
+                                axis,
+                                ref_dir,
+                                radius,
+                                &loops,
+                                band("step_sphere"),
+                            );
+                        }
+                        AnalyticSurface::Torus {
                             center,
                             axis,
                             ref_dir,
                             major_radius,
                             minor_radius,
-                            same_sense,
-                            &loops,
-                            sr,
-                            mat_id,
-                            op_id,
-                        );
+                        } => {
+                            tessellate_torus_face(
+                                &mut mesh,
+                                center,
+                                axis,
+                                ref_dir,
+                                major_radius,
+                                minor_radius,
+                                same_sense,
+                                &loops,
+                                sr,
+                                mat_id,
+                                op_id,
+                            );
+                        }
+                    }
+                } else if let Some(nurbs) = self.parse_nurbs_surface(surf_id) {
+                    let loops = self.collect_face_loops(&bounds);
+                    tessellate_nurbs_face(&mut mesh, &nurbs, &loops, same_sense, mat_id, op_id)?;
+                    if !shell_orient {
+                        for f in &mut mesh.faces[faces_before..] {
+                            f.verts.reverse();
+                        }
+                    }
+                } else if let Some(extrude_dir) = self.parse_linear_extrusion_dir(surf_id) {
+                    let loops = self.collect_face_loops(&bounds);
+                    tessellate_linear_extrusion_face(
+                        &mut mesh,
+                        extrude_dir,
+                        &loops,
+                        mat_id,
+                        op_id,
+                    );
+                    if !shell_orient {
+                        for f in &mut mesh.faces[faces_before..] {
+                            f.verts.reverse();
+                        }
                     }
                 }
-            } else if let Some(nurbs) = self.parse_nurbs_surface(surf_id) {
-                let loops = self.collect_face_loops(&bounds);
-                tessellate_nurbs_face(&mut mesh, &nurbs, &loops, same_sense, mat_id, op_id)?;
-            }
-            if mesh.faces.len() == faces_before {
-                *skipped_faces
-                    .entry(self.surface_kind_name(surf_id))
-                    .or_insert(0) += 1;
+                if mesh.faces.len() == faces_before {
+                    *skipped_faces
+                        .entry(self.surface_kind_name(surf_id))
+                        .or_insert(0) += 1;
+                }
             }
         }
 
@@ -603,9 +634,13 @@ impl ParsedStep {
         }
 
         let mut psa_color: HashMap<usize, StepColor> = HashMap::new();
+        let mut dead_depth: HashMap<usize, usize> = HashMap::new();
         for (&id, ent) in &self.entities {
             if ent.kind == "PRESENTATION_STYLE_ASSIGNMENT" {
-                if let Some(col) = self.find_color_recursive(id, &colour_rgb, 0) {
+                let mut visits = 0usize;
+                if let Some(col) =
+                    self.find_color_recursive(id, &colour_rgb, 0, &mut dead_depth, &mut visits)
+                {
                     psa_color.insert(id, col);
                 }
             }
@@ -619,11 +654,16 @@ impl ParsedStep {
                     let style_refs = parse_ref_list(parts[1]);
                     if let Some(target_id) = parse_ref(parts[2]) {
                         for sr in style_refs {
-                            if let Some(col) = psa_color
-                                .get(&sr)
-                                .cloned()
-                                .or_else(|| self.find_color_recursive(sr, &colour_rgb, 0))
-                            {
+                            if let Some(col) = psa_color.get(&sr).cloned().or_else(|| {
+                                let mut visits = 0usize;
+                                self.find_color_recursive(
+                                    sr,
+                                    &colour_rgb,
+                                    0,
+                                    &mut dead_depth,
+                                    &mut visits,
+                                )
+                            }) {
                                 out.insert(target_id, col);
                                 break;
                             }
@@ -640,24 +680,87 @@ impl ParsedStep {
         id: usize,
         colours: &HashMap<usize, StepColor>,
         depth: usize,
+        dead_depth: &mut HashMap<usize, usize>,
+        visits: &mut usize,
     ) -> Option<StepColor> {
-        if depth > 8 {
+        const MAX_COLOR_DEPTH: usize = 8;
+        const MAX_COLOR_VISITS: usize = 1024;
+        if depth > MAX_COLOR_DEPTH || *visits >= MAX_COLOR_VISITS {
             return None;
         }
         if let Some(c) = colours.get(&id) {
             return Some(c.clone());
         }
+        if dead_depth.get(&id).is_some_and(|&d| d <= depth) {
+            return None;
+        }
+        dead_depth.insert(id, depth);
+        *visits += 1;
         let ent = self.entities.get(&id)?;
         for child in extract_all_refs(&ent.args) {
-            if let Some(c) = self.find_color_recursive(child, colours, depth + 1) {
+            if let Some(c) =
+                self.find_color_recursive(child, colours, depth + 1, dead_depth, visits)
+            {
                 return Some(c);
             }
         }
         None
     }
 
+    /// Resolve a shell reference (plain `CLOSED_SHELL` or `ORIENTED_CLOSED_SHELL`) into
+    /// `(closed_shell_id, orientation)` where `orientation = false` flips all shell faces.
+    fn resolve_shell_ref(&self, id: usize) -> Option<(usize, bool)> {
+        let mut cur = id;
+        let mut orient = true;
+        for _ in 0..8 {
+            let ent = self.entities.get(&cur)?;
+            if ent.kind == "ORIENTED_CLOSED_SHELL" {
+                let parts = split_top_level(&ent.args);
+                // ISO 10303-42: ORIENTED_CLOSED_SHELL(name, *, #closed_shell, .T.|.F.)
+                let next_id = parts
+                    .get(2)
+                    .and_then(|s| parse_ref(s))
+                    .or_else(|| parts.get(1).and_then(|s| parse_ref(s)))?;
+                let flag = parts
+                    .get(3)
+                    .and_then(|s| parse_bool(s))
+                    .or_else(|| parts.get(2).and_then(|s| parse_bool(s)))
+                    .unwrap_or(true);
+                orient = orient == flag;
+                cur = next_id;
+            } else {
+                return Some((cur, orient));
+            }
+        }
+        Some((cur, orient))
+    }
+
+    /// Collect the outer shell (and any void shells for `BREP_WITH_VOIDS`) with effective orientations.
+    fn solid_shells(&self, ent: &RawEntity) -> Vec<(usize, bool)> {
+        let parts = split_top_level(&ent.args);
+        let mut shells = Vec::new();
+        if let Some(outer_ref) = parts.get(1).and_then(|s| parse_ref(s)) {
+            if let Some(resolved) = self.resolve_shell_ref(outer_ref) {
+                shells.push(resolved);
+            }
+        }
+        if ent.kind == "BREP_WITH_VOIDS" {
+            if let Some(voids_str) = parts.get(2) {
+                for vref in parse_ref_list(voids_str) {
+                    if let Some(resolved) = self.resolve_shell_ref(vref) {
+                        shells.push(resolved);
+                    }
+                }
+            }
+        }
+        shells
+    }
+
     fn shell_faces(&self, shell_id: usize) -> Vec<usize> {
-        let Some(ent) = self.entities.get(&shell_id) else {
+        let Some((resolved_id, _)) = self.resolve_shell_ref(shell_id) else {
+            return Vec::new();
+        };
+        let Some(ent) = self.entities.get(&resolved_id) else {
             return Vec::new();
         };
         let parts = split_top_level(&ent.args);
@@ -1092,6 +1195,32 @@ impl ParsedStep {
         .ok()
     }
 
+    /// Parse `SURFACE_OF_LINEAR_EXTRUSION(name, #swept_curve, #vector)` and return its unit
+    /// extrusion direction.
+    fn parse_linear_extrusion_dir(&self, id: usize) -> Option<Vec3> {
+        let ent = self.entities.get(&id)?;
+        if ent.kind != "SURFACE_OF_LINEAR_EXTRUSION" {
+            return None;
+        }
+        let parts = split_top_level(&ent.args);
+        let vec_id = parse_ref(parts.get(2)?)?;
+        let vent = self.entities.get(&vec_id)?;
+        if vent.kind == "VECTOR" {
+            let vparts = split_top_level(&vent.args);
+            let dir_id = parse_ref(vparts.get(1)?)?;
+            let dir = self.direction(dir_id)?;
+            let mag = vparts
+                .get(2)
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .unwrap_or(1.0);
+            Some(if mag < 0.0 { -dir } else { dir })
+        } else if vent.kind == "DIRECTION" {
+            self.direction(vec_id)
+        } else {
+            None
+        }
+    }
+
     fn cartesian_point(&self, id: usize) -> Option<Vec3> {
         let ent = self.entities.get(&id)?;
         if ent.kind != "CARTESIAN_POINT" {
@@ -1346,46 +1475,7 @@ fn tessellate_nurbs_face(
             let h_lid = add_ring_verts(&h_uv, &h_3d);
             holes.push((h_uv, h_lid));
         }
-        holes.sort_by(|a, b| {
-            let ma = a.0.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-            let mb = b.0.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-            mb.total_cmp(&ma)
-        });
-        for (h_uv, h_lid) in holes {
-            let Some((h_start, _)) = h_uv
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
-            else {
-                continue;
-            };
-            let hp = h_uv[h_start];
-            let best_oi = stitched_uv
-                .iter()
-                .enumerate()
-                .min_by(|a, b| {
-                    let da = (a.1 .0 - hp.0).hypot(a.1 .1 - hp.1);
-                    let db = (b.1 .0 - hp.0).hypot(b.1 .1 - hp.1);
-                    da.total_cmp(&db)
-                })
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-            let mut next_uv = Vec::with_capacity(stitched_uv.len() + h_uv.len() + 2);
-            let mut next_lid = Vec::with_capacity(stitched_lid.len() + h_lid.len() + 2);
-            next_uv.extend_from_slice(&stitched_uv[..=best_oi]);
-            next_lid.extend_from_slice(&stitched_lid[..=best_oi]);
-            for k in 0..=h_uv.len() {
-                let idx = (h_start + k) % h_uv.len();
-                next_uv.push(h_uv[idx]);
-                next_lid.push(h_lid[idx]);
-            }
-            next_uv.push(stitched_uv[best_oi]);
-            next_lid.push(stitched_lid[best_oi]);
-            next_uv.extend_from_slice(&stitched_uv[best_oi + 1..]);
-            next_lid.extend_from_slice(&stitched_lid[best_oi + 1..]);
-            stitched_uv = next_uv;
-            stitched_lid = next_lid;
-        }
+        (stitched_uv, stitched_lid) = stitch_holes_into_polygon(stitched_uv, stitched_lid, holes);
     }
 
     let mut tris = ear_clip_simple(&stitched_uv, &stitched_lid);
@@ -1445,8 +1535,9 @@ fn tessellate_nurbs_face(
             }
         }
         // Lawson Delaunay edge-flip passes on non-boundary interior edges for well-shaped triangles.
+        // Use BTreeMap for deterministic edge visitation order across runs (#867).
         for _ in 0..24 {
-            let mut edge_map: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+            let mut edge_map: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
             for (ti, &tri) in tris.iter().enumerate() {
                 for k in 0..3 {
                     let u = tri[k];
@@ -1574,8 +1665,6 @@ fn tessellate_planar_face(
         return;
     }
 
-    let mut stitched_2d = outer_2d;
-    let mut stitched_v = outer_vids;
     let mut holes: Vec<HoleLoop2D> = Vec::new();
     for (li, (pts, _)) in loops.iter().enumerate() {
         if li == outer_idx {
@@ -1590,14 +1679,221 @@ fn tessellate_planar_face(
         let hv: Vec<usize> = h3.iter().map(|&p| mesh.add_vert(p)).collect();
         holes.push((h2, hv));
     }
+    let (stitched_2d, stitched_v) = stitch_holes_into_polygon(outer_2d, outer_vids, holes);
+
+    for tri in ear_clip_simple(&stitched_2d, &stitched_v) {
+        let fi = mesh.add_face(SmallVec::from_slice(&tri), op_id, Some("step_plane"));
+        mesh.faces[fi].surface = Some(sr);
+        mesh.faces[fi].mat_id = mat_id;
+    }
+}
+
+/// Returns true if the ray from `v` toward `q` lies strictly on the material side (left side)
+/// of the polygon corner `vp -> v -> vn` (valid for both CCW outer rings and CW hole rings).
+fn in_left_material_cone(
+    vp: (f64, f64),
+    v: (f64, f64),
+    vn: (f64, f64),
+    q: (f64, f64),
+) -> bool {
+    let eps = 1e-11;
+    let turn = cross2d(vp, v, vn);
+    let c_in = cross2d(vp, v, q);
+    let c_out = cross2d(v, vn, q);
+    if turn >= -eps {
+        c_in > eps && c_out > eps
+    } else {
+        c_in > eps || c_out > eps
+    }
+}
+
+fn point_on_open_segment_2d(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> bool {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-22 {
+        return false;
+    }
+    let cross = (p.0 - a.0) * dy - (p.1 - a.1) * dx;
+    if cross * cross > 1e-18 * len2 {
+        return false;
+    }
+    let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2;
+    t > 1e-9 && t < 1.0 - 1e-9
+}
+
+fn segments_block_bridge_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let near = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).abs() <= 1e-9 && (p.1 - q.1).abs() <= 1e-9;
+    // Incident edges sharing an endpoint with the bridge are checked via the local cone,
+    // except if the other endpoint lies strictly on the open bridge segment.
+    if near(a, c) || near(b, c) {
+        return point_on_open_segment_2d(a, b, d);
+    }
+    if near(a, d) || near(b, d) {
+        return point_on_open_segment_2d(a, b, c);
+    }
+    let eps = 1e-11;
+    let c1 = cross2d(a, b, c);
+    let c2 = cross2d(a, b, d);
+    let c3 = cross2d(c, d, a);
+    let c4 = cross2d(c, d, b);
+    if ((c1 > eps && c2 < -eps) || (c1 < -eps && c2 > eps))
+        && ((c3 > eps && c4 < -eps) || (c3 < -eps && c4 > eps))
+    {
+        return true;
+    }
+    point_on_open_segment_2d(a, b, c)
+        || point_on_open_segment_2d(a, b, d)
+        || point_on_open_segment_2d(c, d, a)
+        || point_on_open_segment_2d(c, d, b)
+}
+
+fn bridge_is_mutually_visible(
+    stitched: &[(f64, f64)],
+    o_idx: usize,
+    hole: &[(f64, f64)],
+    h_idx: usize,
+    remaining_holes: &[HoleLoop2D],
+) -> bool {
+    let a = hole[h_idx];
+    let b = stitched[o_idx];
+    if (b.0 - a.0).hypot(b.1 - a.1) <= 1e-10 {
+        return false;
+    }
+    let hn = hole.len();
+    let hp_prev = hole[(h_idx + hn - 1) % hn];
+    let hp_next = hole[(h_idx + 1) % hn];
+    if !in_left_material_cone(hp_prev, a, hp_next, b) {
+        return false;
+    }
+    let sn = stitched.len();
+    let sp_prev = stitched[(o_idx + sn - 1) % sn];
+    let sp_next = stitched[(o_idx + 1) % sn];
+    if !in_left_material_cone(sp_prev, b, sp_next, a) {
+        return false;
+    }
+    for i in 0..sn {
+        let j = (i + 1) % sn;
+        if segments_block_bridge_2d(a, b, stitched[i], stitched[j]) {
+            return false;
+        }
+    }
+    for i in 0..hn {
+        let j = (i + 1) % hn;
+        if segments_block_bridge_2d(a, b, hole[i], hole[j]) {
+            return false;
+        }
+    }
+    for (rh, _) in remaining_holes {
+        let rn = rh.len();
+        for i in 0..rn {
+            let j = (i + 1) % rn;
+            if segments_block_bridge_2d(a, b, rh[i], rh[j]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Eberly visibility candidate for connecting the rightmost vertex `hp` of a hole to the CCW
+/// outer polygon `stitched` via a horizontal `+X` ray without crossing any boundary edge (#874).
+fn eberly_bridge_candidate(stitched: &[(f64, f64)], hp: (f64, f64)) -> Option<usize> {
+    let n = stitched.len();
+    let mut best_ix = f64::INFINITY;
+    let mut hit_edge: Option<(usize, usize)> = None;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let p0 = stitched[i];
+        let p1 = stitched[j];
+        // For a CCW boundary, an edge crossing y = hp.1 with interior to the left has p0.1 <= hp.1 <= p1.1.
+        if (p0.1 <= hp.1 && p1.1 >= hp.1) || (p1.1 <= hp.1 && p0.1 >= hp.1) {
+            let dy = p1.1 - p0.1;
+            let ix = if dy.abs() <= 1e-12 {
+                if (p0.1 - hp.1).abs() > 1e-12 {
+                    continue;
+                }
+                p0.0.min(p1.0)
+            } else {
+                p0.0 + (hp.1 - p0.1) * (p1.0 - p0.0) / dy
+            };
+            if ix >= hp.0 - 1e-10 && ix < best_ix {
+                best_ix = ix;
+                hit_edge = Some((i, j));
+            }
+        }
+    }
+    let (ei, ej) = hit_edge?;
+    let p0 = stitched[ei];
+    let p1 = stitched[ej];
+    let hit_pt = (best_ix, hp.1);
+    if (p0.0 - hit_pt.0).hypot(p0.1 - hit_pt.1) <= 1e-9 {
+        return Some(ei);
+    }
+    if (p1.0 - hit_pt.0).hypot(p1.1 - hit_pt.1) <= 1e-9 {
+        return Some(ej);
+    }
+    let p_idx = if p0.0 >= p1.0 { ei } else { ej };
+    let p_pt = stitched[p_idx];
+
+    // Check whether any reflex vertex of `stitched` lies inside triangle (hp, hit_pt, p_pt).
+    let tri_sign = cross2d(hp, hit_pt, p_pt);
+    let mut best_reflex: Option<(usize, f64, f64)> = None;
+    for k in 0..n {
+        if k == p_idx {
+            continue;
+        }
+        let prev = stitched[(k + n - 1) % n];
+        let curr = stitched[k];
+        let next = stitched[(k + 1) % n];
+        if cross2d(prev, curr, next) >= 1e-11 {
+            continue; // convex vertex
+        }
+        let in_tri = if tri_sign >= 0.0 {
+            cross2d(hp, hit_pt, curr) >= -1e-10
+                && cross2d(hit_pt, p_pt, curr) >= -1e-10
+                && cross2d(p_pt, hp, curr) >= -1e-10
+        } else {
+            cross2d(hp, hit_pt, curr) <= 1e-10
+                && cross2d(hit_pt, p_pt, curr) <= 1e-10
+                && cross2d(p_pt, hp, curr) <= 1e-10
+        };
+        if in_tri {
+            let dx = curr.0 - hp.0;
+            let dy = curr.1 - hp.1;
+            let dist = dx.hypot(dy);
+            if dist <= 1e-10 {
+                continue;
+            }
+            let ang = dy.abs().atan2(dx);
+            let better = best_reflex.is_none_or(|(_, ba, bd)| {
+                ang < ba - 1e-10 || ((ang - ba).abs() <= 1e-10 && dist < bd)
+            });
+            if better {
+                best_reflex = Some((k, ang, dist));
+            }
+        }
+    }
+    Some(best_reflex.map_or(p_idx, |(k, _, _)| k))
+}
+
+/// Stitch CW hole loops into a CCW outer polygon using visibility-verified bridges so bridges
+/// never intersect the hole or any other boundary loop (#874).
+fn stitch_holes_into_polygon(
+    mut stitched_2d: Vec<(f64, f64)>,
+    mut stitched_v: Vec<usize>,
+    mut holes: Vec<HoleLoop2D>,
+) -> (Vec<(f64, f64)>, Vec<usize>) {
     holes.sort_by(|a, b| {
         let ma = a.0.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         let mb = b.0.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         mb.total_cmp(&ma)
     });
 
-    for (h2, hv) in holes {
-        let Some((h_start, _)) = h2
+    for h_idx in 0..holes.len() {
+        let (ref h2, ref hv) = holes[h_idx];
+        let remaining = &holes[h_idx + 1..];
+        let Some((mut h_start, _)) = h2
             .iter()
             .enumerate()
             .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
@@ -1605,16 +1901,62 @@ fn tessellate_planar_face(
             continue;
         };
         let hp = h2[h_start];
-        let best_oi = stitched_2d
-            .iter()
-            .enumerate()
-            .min_by(|a, b| {
-                let da = (a.1 .0 - hp.0).hypot(a.1 .1 - hp.1);
-                let db = (b.1 .0 - hp.0).hypot(b.1 .1 - hp.1);
-                da.total_cmp(&db)
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+
+        let mut chosen_oi = eberly_bridge_candidate(&stitched_2d, hp)
+            .filter(|&oi| bridge_is_mutually_visible(&stitched_2d, oi, h2, h_start, remaining));
+
+        if chosen_oi.is_none() {
+            let mut order: Vec<usize> = (0..stitched_2d.len()).collect();
+            order.sort_by(|&a, &b| {
+                let pa = stitched_2d[a];
+                let pb = stitched_2d[b];
+                let a_right = pa.0 >= hp.0 - 1e-9;
+                let b_right = pb.0 >= hp.0 - 1e-9;
+                b_right
+                    .cmp(&a_right)
+                    .then_with(|| {
+                        let da = (pa.0 - hp.0).hypot(pa.1 - hp.1);
+                        let db = (pb.0 - hp.0).hypot(pb.1 - hp.1);
+                        da.total_cmp(&db)
+                    })
+            });
+            chosen_oi = order
+                .into_iter()
+                .find(|&oi| bridge_is_mutually_visible(&stitched_2d, oi, h2, h_start, remaining));
+        }
+
+        if chosen_oi.is_none() {
+            let mut best: Option<(usize, usize, f64)> = None;
+            for hi in 0..h2.len() {
+                for oi in 0..stitched_2d.len() {
+                    let d = (stitched_2d[oi].0 - h2[hi].0).hypot(stitched_2d[oi].1 - h2[hi].1);
+                    if best.is_some_and(|(_, _, bd)| d >= bd) {
+                        continue;
+                    }
+                    if bridge_is_mutually_visible(&stitched_2d, oi, h2, hi, remaining) {
+                        best = Some((hi, oi, d));
+                    }
+                }
+            }
+            if let Some((hi, oi, _)) = best {
+                h_start = hi;
+                chosen_oi = Some(oi);
+            }
+        }
+
+        let best_oi = chosen_oi.unwrap_or_else(|| {
+            stitched_2d
+                .iter()
+                .enumerate()
+                .min_by(|a, b| {
+                    let da = (a.1 .0 - hp.0).hypot(a.1 .1 - hp.1);
+                    let db = (b.1 .0 - hp.0).hypot(b.1 .1 - hp.1);
+                    da.total_cmp(&db)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
+
         let mut next_2d = Vec::with_capacity(stitched_2d.len() + h2.len() + 2);
         let mut next_v = Vec::with_capacity(stitched_v.len() + hv.len() + 2);
         next_2d.extend_from_slice(&stitched_2d[..=best_oi]);
@@ -1632,11 +1974,278 @@ fn tessellate_planar_face(
         stitched_v = next_v;
     }
 
-    for tri in ear_clip_simple(&stitched_2d, &stitched_v) {
-        let fi = mesh.add_face(SmallVec::from_slice(&tri), op_id, Some("step_plane"));
-        mesh.faces[fi].surface = Some(sr);
-        mesh.faces[fi].mat_id = mat_id;
+    (stitched_2d, stitched_v)
+}
+
+/// Tessellate a `SURFACE_OF_LINEAR_EXTRUSION` face directly from its sampled STEP boundary loops
+/// so shared curve samples weld watertightly to adjacent end caps and side walls (#878).
+fn tessellate_linear_extrusion_face(
+    mesh: &mut PolyMesh,
+    dir: Vec3,
+    loops: &[(Vec<Vec3>, bool)],
+    mat_id: u16,
+    op_id: u32,
+) {
+    let ax = dir.normalized();
+    if ax.len_sq() < 0.5 || loops.is_empty() {
+        return;
     }
+    let proj_perp = |p: Vec3| p - ax * p.dot(ax);
+
+    let emit_face = |mesh: &mut PolyMesh, indices: &[usize]| {
+        if indices.len() < 3 {
+            return;
+        }
+        let fi = mesh.add_face(SmallVec::from_slice(indices), op_id, Some("step_extrude"));
+        mesh.faces[fi].mat_id = mat_id;
+    };
+
+    // Case 1: Closed extruded profile (2 loops at distinct extrusion stations, e.g. seam-split loop).
+    if let [(a, _), (b, _)] = loops {
+        if a.len() >= 3 && b.len() >= 3 {
+            // Keep `a` in original STEP loop order; reverse `b` so both traverse the cross-section
+            // in the same direction, then align `b_rev[0]` to `a[0]` in the perpendicular plane.
+            let mut b_rev = b.clone();
+            b_rev.reverse();
+            let a0_perp = proj_perp(a[0]);
+            if let Some((start_b, _)) = b_rev.iter().enumerate().min_by(|(_, p), (_, q)| {
+                (proj_perp(**p) - a0_perp)
+                    .len_sq()
+                    .total_cmp(&(proj_perp(**q) - a0_perp).len_sq())
+            }) {
+                b_rev.rotate_left(start_b);
+            }
+            let va: Vec<usize> = a.iter().map(|&p| mesh.add_vert(p)).collect();
+            let vb: Vec<usize> = b_rev.iter().map(|&p| mesh.add_vert(p)).collect();
+            let sa = closed_transverse_arc_params(a, ax);
+            let sb = closed_transverse_arc_params(&b_rev, ax);
+            let (mut i, mut j) = (0usize, 0usize);
+            let (na, nb) = (va.len(), vb.len());
+            while i < na || j < nb {
+                let pa = if i < na { sa[i + 1] } else { f64::INFINITY };
+                let pb = if j < nb { sb[j + 1] } else { f64::INFINITY };
+                let ai = va[i % na];
+                let bj = vb[j % nb];
+                if (pa - pb).abs() < 1e-4 && i < na && j < nb {
+                    let ai1 = va[(i + 1) % na];
+                    let bj1 = vb[(j + 1) % nb];
+                    emit_face(mesh, &[ai, ai1, bj1, bj]);
+                    i += 1;
+                    j += 1;
+                } else if pa < pb && i < na {
+                    let ai1 = va[(i + 1) % na];
+                    emit_face(mesh, &[ai, ai1, bj]);
+                    i += 1;
+                } else if j < nb {
+                    let bj1 = vb[(j + 1) % nb];
+                    emit_face(mesh, &[ai, bj1, bj]);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            return;
+        }
+    }
+
+    // Case 2: Open extruded profile (1 loop consisting of 2 opposite profile chains joined by
+    // 2 ruling edges parallel to `ax`, e.g. an extruded Bézier arc in #878).
+    if let [(pts, _)] = loops {
+        let n = pts.len();
+        if n >= 4 {
+            let is_ruling: Vec<bool> = (0..n)
+                .map(|k| {
+                    let d = pts[(k + 1) % n] - pts[k];
+                    let len = d.len();
+                    if len <= 1e-9 {
+                        return false;
+                    }
+                    let dt = d.dot(ax).abs();
+                    let d_perp = (d - ax * d.dot(ax)).len();
+                    dt > 1e-7 && d_perp <= 1e-3 * len
+                })
+                .collect();
+
+            // Find maximal contiguous runs of ruling edges.
+            let mut ruling_runs: Vec<(usize, usize)> = Vec::new();
+            let first_non_ruling = is_ruling.iter().position(|&r| !r);
+            if let Some(base) = first_non_ruling {
+                let mut offset = 0usize;
+                while offset < n {
+                    let idx = (base + offset) % n;
+                    if is_ruling[idx] {
+                        let start = idx;
+                        let mut len = 0usize;
+                        while offset < n && is_ruling[(base + offset) % n] {
+                            len += 1;
+                            offset += 1;
+                        }
+                        ruling_runs.push((start, len));
+                    } else {
+                        offset += 1;
+                    }
+                }
+            }
+
+            if ruling_runs.len() == 2 && ruling_runs[0].1 == 1 && ruling_runs[1].1 == 1 {
+                let r0 = ruling_runs[0].0; // edge r0 -> (r0+1)%n
+                let r1 = ruling_runs[1].0; // edge r1 -> (r1+1)%n
+                let collect_chain = |start: usize, end: usize| -> Vec<Vec3> {
+                    let mut out = Vec::new();
+                    let mut cur = start;
+                    loop {
+                        out.push(pts[cur]);
+                        if cur == end {
+                            break;
+                        }
+                        cur = (cur + 1) % n;
+                    }
+                    out
+                };
+                // chain_a runs from (r1+1)%n -> ... -> r0 (exact loop order).
+                // chain_b runs from (r0+1)%n -> ... -> r1 (exact loop order).
+                let chain_a = collect_chain((r1 + 1) % n, r0);
+                let mut chain_b = collect_chain((r0 + 1) % n, r1);
+                chain_b.reverse(); // align chain_b[0] with chain_a[0] on ruling r1, end on r0.
+                if chain_a.len() >= 2 && chain_b.len() >= 2 {
+                    let va: Vec<usize> = chain_a.iter().map(|&p| mesh.add_vert(p)).collect();
+                    let vb: Vec<usize> = chain_b.iter().map(|&p| mesh.add_vert(p)).collect();
+                    let sa = open_transverse_arc_params(&chain_a, ax);
+                    let sb = open_transverse_arc_params(&chain_b, ax);
+                    let (mut i, mut j) = (0usize, 0usize);
+                    let (na, nb) = (va.len() - 1, vb.len() - 1);
+                    while i < na || j < nb {
+                        let pa = if i < na { sa[i + 1] } else { f64::INFINITY };
+                        let pb = if j < nb { sb[j + 1] } else { f64::INFINITY };
+                        if (pa - pb).abs() < 1e-4 && i < na && j < nb {
+                            emit_face(mesh, &[va[i], va[i + 1], vb[j + 1], vb[j]]);
+                            i += 1;
+                            j += 1;
+                        } else if pa < pb && i < na {
+                            emit_face(mesh, &[va[i], va[i + 1], vb[j]]);
+                            i += 1;
+                        } else if j < nb {
+                            emit_face(mesh, &[va[i], vb[j + 1], vb[j]]);
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // Fallback: project loops into 2D (dominant transverse axis, extrusion axis) and ear-clip.
+    let all_pts: Vec<Vec3> = loops.iter().flat_map(|(l, _)| l.iter().copied()).collect();
+    if all_pts.len() < 3 {
+        return;
+    }
+    let u = {
+        let fb = if ax.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        ax.cross(fb).normalized()
+    };
+    let v = ax.cross(u).normalized();
+    // Pick transverse projection direction with largest span.
+    let span_u = all_pts
+        .iter()
+        .map(|p| p.dot(u))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), x| {
+            (mn.min(x), mx.max(x))
+        });
+    let span_v = all_pts
+        .iter()
+        .map(|p| p.dot(v))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(mn, mx), x| {
+            (mn.min(x), mx.max(x))
+        });
+    let s_ax = if (span_u.1 - span_u.0) >= (span_v.1 - span_v.0) {
+        u
+    } else {
+        v
+    };
+    let proj = |p: Vec3| (p.dot(s_ax), p.dot(ax));
+    let outer_idx = loops
+        .iter()
+        .position(|&(_, is_out)| is_out)
+        .unwrap_or(0);
+    let mut outer_2d: Vec<(f64, f64)> = loops[outer_idx].0.iter().map(|&p| proj(p)).collect();
+    let mut outer_3d = loops[outer_idx].0.clone();
+    let orig_area = signed_area_2d(&outer_2d);
+    if orig_area < 0.0 {
+        outer_2d.reverse();
+        outer_3d.reverse();
+    }
+    let outer_vids: Vec<usize> = outer_3d.iter().map(|&p| mesh.add_vert(p)).collect();
+    let mut holes: Vec<HoleLoop2D> = Vec::new();
+    for (li, (pts, _)) in loops.iter().enumerate() {
+        if li == outer_idx {
+            continue;
+        }
+        let mut h2: Vec<(f64, f64)> = pts.iter().map(|&p| proj(p)).collect();
+        let mut h3 = pts.clone();
+        if signed_area_2d(&h2) > 0.0 {
+            h2.reverse();
+            h3.reverse();
+        }
+        let hv: Vec<usize> = h3.iter().map(|&p| mesh.add_vert(p)).collect();
+        holes.push((h2, hv));
+    }
+    let (stitched_2d, stitched_v) = stitch_holes_into_polygon(outer_2d, outer_vids, holes);
+    let flip = orig_area < 0.0;
+    for [a, b, c] in ear_clip_simple(&stitched_2d, &stitched_v) {
+        if flip {
+            emit_face(mesh, &[a, c, b]);
+        } else {
+            emit_face(mesh, &[a, b, c]);
+        }
+    }
+}
+
+fn open_transverse_arc_params(pts: &[Vec3], ax: Vec3) -> Vec<f64> {
+    let mut cum = Vec::with_capacity(pts.len());
+    cum.push(0.0);
+    for w in pts.windows(2) {
+        let d = w[1] - w[0];
+        let perp = (d - ax * d.dot(ax)).len();
+        cum.push(cum.last().copied().unwrap_or(0.0) + perp);
+    }
+    let total = cum.last().copied().unwrap_or(0.0);
+    if total > 1e-12 {
+        for s in &mut cum {
+            *s /= total;
+        }
+    } else if pts.len() > 1 {
+        let denom = (pts.len() - 1) as f64;
+        for (i, s) in cum.iter_mut().enumerate() {
+            *s = i as f64 / denom;
+        }
+    }
+    cum
+}
+
+fn closed_transverse_arc_params(pts: &[Vec3], ax: Vec3) -> Vec<f64> {
+    let n = pts.len();
+    let mut cum = Vec::with_capacity(n + 1);
+    cum.push(0.0);
+    for i in 0..n {
+        let d = pts[(i + 1) % n] - pts[i];
+        let perp = (d - ax * d.dot(ax)).len();
+        cum.push(cum.last().copied().unwrap_or(0.0) + perp);
+    }
+    let total = cum.last().copied().unwrap_or(0.0);
+    if total > 1e-12 {
+        for s in &mut cum {
+            *s /= total;
+        }
+    } else if n > 0 {
+        let denom = n as f64;
+        for (i, s) in cum.iter_mut().enumerate() {
+            *s = i as f64 / denom;
+        }
+    }
+    cum
 }
 
 // Measure around the axis, keeping the original samples so adjacent faces
