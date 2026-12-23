@@ -730,6 +730,33 @@ impl Scene {
         Ok((text, key, next_dir))
     }
 
+    /// Read raw bytes from either `self.assets` or the sandboxed filesystem gate (`--no-fs` /
+    /// `--root` / `--allow-import-dir`), enforcing `max_import_bytes()` (#465, #471, #386).
+    pub fn read_sandboxed_asset_bytes(&self, path_or_key: &str) -> Result<Vec<u8>, String> {
+        let max_bytes = crate::import::max_import_bytes();
+        if let Some(bytes) = self.assets.get(path_or_key) {
+            if bytes.len() > max_bytes {
+                return Err(format!("asset '{path_or_key}' exceeds max size ({max_bytes} bytes)"));
+            }
+            return Ok(bytes.clone());
+        }
+        let path = self.resolve_import_path(path_or_key)?;
+        use std::io::Read;
+        let file = std::fs::File::open(&path)
+            .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "file '{}' exceeds max size ({max_bytes} bytes)",
+                path.display()
+            ));
+        }
+        Ok(bytes)
+    }
+
     fn resolve_import_path(&self, path_or_key: &str) -> Result<std::path::PathBuf, String> {
         let target = Path::new(path_or_key);
         if !self.allow_fs_import {
@@ -1290,6 +1317,38 @@ impl Scene {
     ) -> Result<Vec<u8>, SceneError> {
         let mesh = self.merged_scene_mesh()?;
         crate::render::render_view_png_bytes(&mesh, size, view).map_err(SceneError::OpFailed)
+    }
+
+    /// Export a vector PDF 1.4 blueprint of a single part (or last modified part) (#338).
+    pub fn export_blueprint_pdf_with_options(
+        &self,
+        path: &Path,
+        part_opt: Option<&str>,
+        opts: &crate::render::BlueprintOptions,
+    ) -> Result<(), SceneError> {
+        let title = part_opt
+            .or_else(|| self.last_part_name())
+            .unwrap_or("sculta_part");
+        let mesh = self.merged_mesh(part_opt)?;
+        crate::render::write_blueprint_pdf_with_options(&mesh, title, path, self.unit, opts)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Export a vector PDF 1.4 blueprint of ALL named parts in the scene (#338).
+    pub fn export_blueprint_pdf_scene_with_options(
+        &self,
+        path: &Path,
+        opts: &crate::render::BlueprintOptions,
+    ) -> Result<(), SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::render::write_blueprint_pdf_with_options(
+            &mesh,
+            "sculta_scene",
+            path,
+            self.unit,
+            opts,
+        )
+        .map_err(SceneError::OpFailed)
     }
 
     pub fn export_blueprint_svg(

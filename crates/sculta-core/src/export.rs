@@ -3596,6 +3596,12 @@ pub fn export_mesh_bytes_with_unit(
         "wrl" => write_wrl_bytes(mesh, true),
         "vox" => write_vox_bytes(mesh, 32),
         "dxf" => write_dxf_mesh_bytes(&[("mesh", mesh)]),
+        "pdf" => crate::render::render_blueprint_pdf_bytes_with_options(
+            mesh,
+            "sculta_part",
+            unit,
+            &crate::render::BlueprintOptions::default(),
+        ),
         "step" | "stp" => write_step_bytes_with_unit(mesh, unit),
         other => Err(unsupported_export_extension(
             "export",
@@ -3978,6 +3984,7 @@ const MESH_FILE_FORMATS: &[&str] = &[
     "wrl",
     "vox",
     "dxf",
+    "pdf",
     "step",
     "stp",
     #[cfg(not(target_arch = "wasm32"))]
@@ -3986,7 +3993,7 @@ const MESH_FILE_FORMATS: &[&str] = &[
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const SCENE_FILE_FORMATS: &[&str] = &[
     "glb", "gltf", "blend", "obj", "3mf", "stl", "ply", "off", "usda", "usdz", "dae", "amf", "x3d",
-    "wrl", "vox", "dxf", "step", "stp", "png", "svg",
+    "wrl", "vox", "dxf", "pdf", "step", "stp", "png", "svg",
 ];
 
 /// Check a native mesh or scene file extension without opening the output path.

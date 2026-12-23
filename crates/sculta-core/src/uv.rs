@@ -3427,8 +3427,23 @@ pub fn indexed_islands(
 /// Projects each face onto its dominant world axis plane (`XY`, `YZ`, or `XZ`) scaled by `scale`
 /// (`scale=1.0` => 1 UV unit per model unit; Z stays vertical on side walls so horizontal courses align).
 pub fn box_uv_project(mesh: &mut PolyMesh, scale: f64) -> Result<(), String> {
+    box_uv_project_rect(mesh, scale, None)
+}
+
+/// Like [`box_uv_project`], optionally remapping each face's projected UVs into a `[u0, v0, u1, v1]`
+/// texture-atlas sub-rectangle (#167).
+pub fn box_uv_project_rect(
+    mesh: &mut PolyMesh,
+    scale: f64,
+    atlas_rect: Option<[f64; 4]>,
+) -> Result<(), String> {
     if !scale.is_finite() || scale <= 0.0 {
         return Err(format!("box_uv: scale must be finite and > 0 (got {scale})"));
+    }
+    if let Some([u0, v0, u1, v1]) = atlas_rect {
+        if ![u0, v0, u1, v1].iter().all(|v| v.is_finite()) || u1 <= u0 || v1 <= v0 {
+            return Err("box_uv: rect=(u0, v0, u1, v1) must be finite with u1 > u0 and v1 > v0".into());
+        }
     }
     if mesh.faces.is_empty() {
         return Err("box_uv: empty mesh".into());
@@ -3451,7 +3466,7 @@ pub fn box_uv_project(mesh: &mut PolyMesh, scale: f64) -> Result<(), String> {
         let ax = norm.x.abs();
         let ay = norm.y.abs();
         let az = norm.z.abs();
-        let mut uvs = Vec::with_capacity(n);
+        let mut raw_uvs: Vec<(f64, f64)> = Vec::with_capacity(n);
         for &vi in &f.verts {
             let p = verts[vi];
             let (u, v) = if az >= ax && az >= ay {
@@ -3471,7 +3486,29 @@ pub fn box_uv_project(mesh: &mut PolyMesh, scale: f64) -> Result<(), String> {
             } else {
                 (p.x * scale, p.z * scale)
             };
-            uvs.push([u as f32, v as f32]);
+            raw_uvs.push((u, v));
+        }
+        let mut uvs = Vec::with_capacity(n);
+        if let Some([u0, v0, u1, v1]) = atlas_rect {
+            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &(u, v) in &raw_uvs {
+                min_u = min_u.min(u);
+                max_u = max_u.max(u);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            let du = (max_u - min_u).max(1e-9);
+            let dv = (max_v - min_v).max(1e-9);
+            for (u, v) in raw_uvs {
+                let nu = u0 + ((u - min_u) / du) * (u1 - u0);
+                let nv = v0 + ((v - min_v) / dv) * (v1 - v0);
+                uvs.push([nu as f32, nv as f32]);
+            }
+        } else {
+            for (u, v) in raw_uvs {
+                uvs.push([u as f32, v as f32]);
+            }
         }
         f.uvs = uvs;
     }

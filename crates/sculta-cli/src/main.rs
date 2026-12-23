@@ -1041,8 +1041,20 @@ fn main() {
             require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
         }
     }
-    for svg in &draw_paths {
-        require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
+    for draw_path in &draw_paths {
+        let ext = draw_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "svg" | "pdf" | "dxf") {
+            let flag = if is_draw_cmd { "--out" } else { "--draw" };
+            eprintln!(
+                "ERR: {flag} expects a .svg, .pdf, or .dxf path (got '{}')",
+                draw_path.display()
+            );
+            process::exit(2);
+        }
     }
 
     let fail_io = |msg: String| -> ! {
@@ -1206,11 +1218,34 @@ fn main() {
                     fail_output(format!("export failed: {e}"));
                 }
             }
-            for svg in &draw_paths {
-                let res = if export_scene {
-                    scene.export_blueprint_svg_scene_with_options(svg, &blueprint_opts)
-                } else {
-                    scene.export_blueprint_svg_with_options(svg, None, &blueprint_opts)
+            for draw_path in &draw_paths {
+                let ext = draw_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let res = match ext.as_str() {
+                    "pdf" => {
+                        if export_scene {
+                            scene.export_blueprint_pdf_scene_with_options(draw_path, &blueprint_opts)
+                        } else {
+                            scene.export_blueprint_pdf_with_options(draw_path, None, &blueprint_opts)
+                        }
+                    }
+                    "dxf" => {
+                        if export_scene {
+                            scene.export_scene_path(draw_path).map(|_| ())
+                        } else {
+                            scene.export(draw_path, None).map(|_| ())
+                        }
+                    }
+                    _ => {
+                        if export_scene {
+                            scene.export_blueprint_svg_scene_with_options(draw_path, &blueprint_opts)
+                        } else {
+                            scene.export_blueprint_svg_with_options(draw_path, None, &blueprint_opts)
+                        }
+                    }
                 };
                 if let Err(e) = res {
                     fail_output(format!("draw failed: {e}"));

@@ -895,15 +895,22 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "facets" => 3,
         "thread" | "helix" => 5,
         "sweep" => 2,
-        "text3d" | "text" => 3,
+        "text3d" | "text" => 4,
         "gear" => 7,
+        "bevel_gear" => 6,
+        "worm" => 4,
+        "heightfield" => 4,
+        "conform" => 5,
+        "load_csv" => 3,
+        "load_json" => 2,
         "load_scene" | "load_solid" => 2,
         "load" | "import" => 3,
         "pivot" | "group" => 2,
         "camera" => 4,
         "light" => 5,
         "sun" => 4,
-        "box_uv" => 2,
+        "box_uv" => 3,
+        "offset" => 2,
         "smooth" => 3,
         "flat" => 1,
         "between" => 2,
@@ -928,7 +935,8 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "extrude2d" => 2,
         "hull" => 0,
         "merge" => 0,
-        "box_uv" => 1,
+        "box_uv" => 2,
+        "offset" => 1,
         "bevel" => 4,
         "shell" | "extrude" | "subsurf" | "subdiv" => 2,
         "inset" => 3,
@@ -1024,6 +1032,12 @@ const CALL_NAMES: &[&str] = &[
     "text3d",
     "text",
     "gear",
+    "bevel_gear",
+    "worm",
+    "heightfield",
+    "conform",
+    "load_csv",
+    "load_json",
     "load",
     "import",
     "load_scene",
@@ -1121,6 +1135,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "extrude2d",
     "bevel",
     "shell",
+    "offset",
     "extrude",
     "inset",
     "subsurf",
@@ -1330,18 +1345,44 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "facets" => &["points", "pts", "verts", "faces", "thickness", "t", "wall", "offset", "tags", "rot", "rotate", "at", "center", "z0"],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "major", "minor", "pitch", "p", "turns", "n", "length", "h", "height", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "scales", "cap", "twist", "twist_deg", "up", "rot", "rotate", "at", "center", "z0"],
-        "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
+        "text3d" | "text" => &[
+            "text", "size", "h", "height", "depth", "d", "t", "font", "fontfile",
+            "rot", "rotate", "at", "center", "z0",
+        ],
         "gear" => &[
             "teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa",
             "bore", "bore_r", "helix", "helix_angle", "helix_steps", "steps",
+            "internal", "rim", "rim_thickness",
             "rot", "rotate", "at", "center", "z0",
         ],
+        "bevel_gear" => &[
+            "teeth", "z", "n", "module", "m", "cone", "cone_angle", "face_width", "fw", "w",
+            "pressure_angle", "pa", "bore", "bore_r",
+            "rot", "rotate", "at", "center", "z0",
+        ],
+        "worm" => &[
+            "module", "m", "starts", "length", "len", "l", "h", "pitch_radius", "rp", "r",
+            "rot", "rotate", "at", "center", "z0",
+        ],
+        "heightfield" => &[
+            "source", "path", "file", "grid", "heights", "cell", "cell_x", "cell_y",
+            "base", "base_z", "z_scale", "scale_z",
+            "rot", "rotate", "at", "center", "z0",
+        ],
+        "conform" => &[
+            "profile", "points", "pts", "onto", "target", "mesh", "t", "thickness",
+            "dir", "direction", "offset",
+            "rot", "rotate", "at", "center", "z0",
+        ],
+        "load_csv" => &["path", "file", "header", "sep", "delimiter"],
+        "load_json" => &["path", "file", "key"],
         "hull" => &["parts", "points", "pts", "rot", "rotate", "at", "center", "z0"],
         "merge" => &["parts", "meshes", "rot", "rotate", "at", "center", "z0"],
         "camera" => &["eye", "at", "pos", "target", "look_at", "up", "fov", "fov_deg", "znear", "zfar", "name"],
         "light" => &["kind", "type", "at", "pos", "target", "look_at", "color", "intensity", "inner_cone", "outer_cone", "name"],
         "sun" => &["at", "pos", "dir", "target", "color", "intensity", "name"],
-        "box_uv" => &["mesh", "part", "scale", "s"],
+        "box_uv" => &["mesh", "part", "scale", "s", "rect", "atlas"],
+        "offset" => &["mesh", "part", "d", "dist", "distance", "offset"],
         "load_scene" => &["path", "yup", "frames"],
         "load_solid" => &["path", "yup"],
         "load" | "import" => &["path", "file", "yup", "union", "rot", "rotate", "at", "center", "z0"],
@@ -1368,7 +1409,8 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "repair" => &["weld_tol", "tol", "fill_holes", "fix_winding"],
         "hull" => &[],
         "merge" => &[],
-        "box_uv" => &["scale", "s"],
+        "box_uv" => &["scale", "s", "rect", "atlas"],
+        "offset" => &["d", "dist", "distance", "offset"],
         "fillet2d" => &["r", "radius", "segs", "segments"],
         "chamfer2d" => &["d", "dist", "distance"],
         "offset2d" => &["d", "delta", "dist", "join", "segs", "segments"],
@@ -1398,6 +1440,11 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "transmission",
             "ior",
             "double_sided",
+            "texture",
+            "map",
+            "base_color_texture",
+            "emissive_texture",
+            "emissive_map",
             "faces",
             "tag",
         ],
@@ -4330,6 +4377,98 @@ impl<'a> Parser<'a> {
                 run_res.map_err(|e| format!("{ctx}: in '{path}': {e}"))?;
                 return Ok(Val::Bool(true));
             }
+            "load_csv" => {
+                let path = kw
+                    .get_any(&["path", "file"])
+                    .or(pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing CSV path or asset key"))?
+                    .as_str(&ctx)?;
+                let skip_header = kw
+                    .get("header")
+                    .or(pos.get(1))
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
+                let sep_str = kw
+                    .get_any(&["sep", "delimiter"])
+                    .or(pos.get(2))
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or(",");
+                let sep = sep_str.chars().next().unwrap_or(',');
+                let bytes = self
+                    .scene
+                    .read_sandboxed_asset_bytes(path)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| format!("{ctx}: '{path}' is not valid UTF-8"))?;
+                let mut rows = Vec::new();
+                let mut skipped = false;
+                for raw_line in text.lines() {
+                    let line_s = raw_line.trim();
+                    if line_s.is_empty() || line_s.starts_with('#') {
+                        continue;
+                    }
+                    if skip_header && !skipped {
+                        skipped = true;
+                        continue;
+                    }
+                    let cells: Vec<Val> = line_s
+                        .split(sep)
+                        .map(|cell| {
+                            let c = cell.trim().trim_matches('"');
+                            if let Ok(n) = c.parse::<f64>() {
+                                if n.is_finite() {
+                                    return Val::Num(n);
+                                }
+                            }
+                            Val::Str(c.to_string())
+                        })
+                        .collect();
+                    rows.push(Val::List(cells));
+                }
+                return Ok(Val::List(rows));
+            }
+            "load_json" => {
+                let path = kw
+                    .get_any(&["path", "file"])
+                    .or(pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing JSON path or asset key"))?
+                    .as_str(&ctx)?;
+                let key_path = kw
+                    .get("key")
+                    .or(pos.get(1))
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?;
+                let bytes = self
+                    .scene
+                    .read_sandboxed_asset_bytes(path)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                let root: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("{ctx}: invalid JSON in '{path}': {e}"))?;
+                let mut cur = &root;
+                if let Some(kp) = key_path {
+                    for seg in kp.split('.').filter(|s| !s.is_empty()) {
+                        if let Some(obj) = cur.as_object() {
+                            cur = obj.get(seg).ok_or_else(|| {
+                                format!("{ctx}: key '{seg}' not found in JSON path '{kp}'")
+                            })?;
+                        } else if let Some(arr) = cur.as_array() {
+                            let idx = seg.parse::<usize>().map_err(|_| {
+                                format!("{ctx}: expected array index for '{seg}' in '{kp}'")
+                            })?;
+                            cur = arr.get(idx).ok_or_else(|| {
+                                format!("{ctx}: index {idx} out of bounds in '{kp}'")
+                            })?;
+                        } else {
+                            return Err(format!(
+                                "{ctx}: cannot traverse '{seg}' into non-container JSON value"
+                            ));
+                        }
+                    }
+                }
+                return json_to_val(cur, &ctx);
+            }
             "decal_anchor" | "anchor" if !matches!(pos.first(), Some(Val::Mesh(_))) => {
                 let part_opt = kw.get("part").map(|v| v.as_str(&ctx)).transpose()?;
                 let target_mesh = match part_opt {
@@ -4353,7 +4492,7 @@ impl<'a> Parser<'a> {
             // Functional call equivalents of pipeline ops: e.g. cut(base, cyl(...)), bevel(nut, top_rim, 0.1)
             "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "smooth_add" | "sadd"
             | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" | "repair" | "bevel"
-            | "shell" | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate"
+            | "shell" | "offset" | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate"
             | "rot" | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial" | "mat" | "material"
             | "color" | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
@@ -4950,14 +5089,28 @@ impl<'a> Parser<'a> {
                     .as_str(&ctx)?;
                 let h = get_num_any(1, &["size", "h", "height"], Some(0.5))?;
                 let d = get_num_any(2, &["depth", "d", "t"], Some(0.1))?;
-                let mesh = sculta_core::primitives::make_text_3d(txt, h, d, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
-                if txt.chars().any(|c| c.is_ascii_lowercase()) {
-                    self.scene.push_warning(format!(
-                        "{ctx}: lowercase letters in \"{txt}\" are drawn as capitals (the built-in font has capitals only)"
-                    ));
+                let font_path = kw
+                    .get_any(&["font", "fontfile"])
+                    .or(pos.get(3))
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?;
+                if let Some(fp) = font_path {
+                    let font_bytes = self
+                        .scene
+                        .read_sandboxed_asset_bytes(fp)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    sculta_core::ttf::make_text_3d_ttf(txt, &font_bytes, h, d, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                } else {
+                    let mesh = sculta_core::primitives::make_text_3d(txt, h, d, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    if txt.chars().any(|c| c.is_ascii_lowercase()) {
+                        self.scene.push_warning(format!(
+                            "{ctx}: lowercase letters in \"{txt}\" are drawn as capitals (the built-in font has capitals only; pass font=\"file.ttf\" for TrueType)"
+                        ));
+                    }
+                    mesh
                 }
-                mesh
             }
             "gear" => {
                 let teeth = whole_count_named(
@@ -4968,15 +5121,169 @@ impl<'a> Parser<'a> {
                 let module = get_num_any(1, &["module", "m"], Some(1.0))?;
                 let h = get_num_any(2, &["h", "height"], Some(1.0))?;
                 let pa = get_num_any(3, &["pressure_angle", "pa"], Some(20.0))?;
-                let bore = get_num_any(4, &["bore", "bore_r"], Some(0.0))?;
-                let helix = get_num_any(5, &["helix", "helix_angle"], Some(0.0))?;
-                let helix_steps = if let Some(v) = kw.get_any(&["helix_steps", "steps"]).or(pos.get(6)) {
-                    Some(whole_count(v.as_num(&ctx)?, &ctx)?)
+                let internal = kw
+                    .get("internal")
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
+                if internal {
+                    let rim = kw
+                        .get_any(&["rim", "rim_thickness"])
+                        .map(|v| v.as_num(&ctx))
+                        .transpose()?
+                        .unwrap_or(2.5 * module);
+                    sculta_core::primitives::make_gear_internal(teeth, module, h, pa, rim, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
                 } else {
-                    None
+                    let bore = get_num_any(4, &["bore", "bore_r"], Some(0.0))?;
+                    let helix = get_num_any(5, &["helix", "helix_angle"], Some(0.0))?;
+                    let helix_steps = if let Some(v) = kw.get_any(&["helix_steps", "steps"]).or(pos.get(6)) {
+                        Some(whole_count(v.as_num(&ctx)?, &ctx)?)
+                    } else {
+                        None
+                    };
+                    sculta_core::primitives::make_gear_helical(
+                        teeth, module, h, pa, bore, helix, helix_steps, op_id,
+                    )
+                    .map_err(|e| format!("{ctx}: {e}"))?
+                }
+            }
+            "bevel_gear" => {
+                let teeth = whole_count_named(
+                    get_num_any(0, &["teeth", "z", "n"], None)?,
+                    "teeth (z)",
+                    &ctx,
+                )?;
+                let module = get_num_any(1, &["module", "m"], Some(1.0))?;
+                let cone = get_num_any(2, &["cone", "cone_angle"], Some(45.0))?;
+                let default_fw = 0.25 * (module * (teeth as f64) * 0.5) / cone.to_radians().sin().max(0.1);
+                let fw = get_num_any(3, &["face_width", "fw", "w"], Some(default_fw))?;
+                let pa = get_num_any(4, &["pressure_angle", "pa"], Some(20.0))?;
+                let bore = get_num_any(5, &["bore", "bore_r"], Some(0.0))?;
+                sculta_core::primitives::make_bevel_gear(teeth, module, cone, fw, pa, bore, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
+            }
+            "worm" => {
+                let module = get_num_any(0, &["module", "m"], Some(1.0))?;
+                let starts = whole_count_named(
+                    get_num_any(1, &["starts"], Some(1.0))?,
+                    "starts",
+                    &ctx,
+                )?;
+                let length = get_num_any(2, &["length", "len", "l", "h"], Some(20.0 * module))?;
+                let rp = get_num_any(3, &["pitch_radius", "rp", "r"], Some(0.0))?;
+                sculta_core::primitives::make_worm(module, starts, length, rp, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
+            }
+            "heightfield" => {
+                let src = kw
+                    .get_any(&["source", "path", "file", "grid", "heights"])
+                    .or(pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing elevation grid or .asc file path"))?;
+                let explicit_cell = kw
+                    .get("cell")
+                    .or(pos.get(1))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?;
+                let base_z = get_num_any(2, &["base", "base_z"], Some(0.0))?;
+                let z_scale = get_num_any(3, &["z_scale", "scale_z"], Some(1.0))?;
+                let (grid, default_cell) = match src {
+                    Val::Str(path) => {
+                        let bytes = self
+                            .scene
+                            .read_sandboxed_asset_bytes(path)
+                            .map_err(|e| format!("{ctx}: {e}"))?;
+                        let text = std::str::from_utf8(&bytes)
+                            .map_err(|_| format!("{ctx}: '{path}' is not valid UTF-8"))?;
+                        if text.to_ascii_lowercase().contains("ncols") {
+                            sculta_core::primitives::parse_esri_ascii_grid(text)
+                                .map_err(|e| format!("{ctx}: {e}"))?
+                        } else {
+                            let mut rows = Vec::new();
+                            for raw_line in text.lines() {
+                                let line_s = raw_line.trim();
+                                if line_s.is_empty() || line_s.starts_with('#') {
+                                    continue;
+                                }
+                                let row: Vec<f64> = line_s
+                                    .split(|c: char| c == ',' || c.is_whitespace())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|tok| {
+                                        tok.parse::<f64>().map_err(|_| {
+                                            format!("{ctx}: invalid elevation '{tok}'")
+                                        })
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                if !row.is_empty() {
+                                    rows.push(row);
+                                }
+                            }
+                            (rows, 1.0)
+                        }
+                    }
+                    Val::List(rows_val) => {
+                        let mut rows = Vec::with_capacity(rows_val.len());
+                        for r in rows_val {
+                            match r {
+                                Val::List(cols) => {
+                                    let row = cols
+                                        .iter()
+                                        .map(|v| v.as_num(&ctx))
+                                        .collect::<Result<Vec<_>, _>>()?;
+                                    rows.push(row);
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "{ctx}: grid must be a 2D list of elevation numbers"
+                                    ))
+                                }
+                            }
+                        }
+                        (rows, 1.0)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{ctx}: expected file path string or 2D list of elevation numbers"
+                        ))
+                    }
                 };
-                sculta_core::primitives::make_gear_helical(
-                    teeth, module, h, pa, bore, helix, helix_steps, op_id,
+                let cell_x = kw
+                    .get("cell_x")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .or(explicit_cell)
+                    .unwrap_or(default_cell);
+                let cell_y = kw
+                    .get("cell_y")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .or(explicit_cell)
+                    .unwrap_or(default_cell);
+                sculta_core::primitives::make_heightfield_from_grid(
+                    &grid, cell_x, cell_y, base_z, z_scale, op_id,
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?
+            }
+            "conform" => {
+                let prof_val = kw
+                    .get_any(&["profile", "points", "pts"])
+                    .or(pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing 2D profile"))?;
+                let prof = prof_val.as_vec2_list(&ctx)?;
+                let target = kw
+                    .get_any(&["onto", "target", "mesh"])
+                    .or(pos.get(1))
+                    .ok_or_else(|| format!("{ctx}: missing target mesh (onto=...)"))?
+                    .as_mesh(&ctx)?;
+                let thickness = get_num_any(2, &["t", "thickness"], Some(0.05))?;
+                let dir = if let Some(dv) = kw.get_any(&["dir", "direction"]).or(pos.get(3)) {
+                    dv.as_vec3(&ctx)?
+                } else {
+                    Vec3::new(0.0, 0.0, -1.0)
+                };
+                let offset = get_num_any(4, &["offset"], Some(0.0))?;
+                sculta_core::ops::conform_profile_onto_mesh(
+                    &prof, &target, dir, thickness, offset, op_id,
                 )
                 .map_err(|e| format!("{ctx}: {e}"))?
             }
@@ -6074,9 +6381,35 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(1.0);
-                sculta_core::uv::box_uv_project(&mut mesh, scale)
+                let rect = if let Some(rv) = kw.get_any(&["rect", "atlas"]).or(pos.get(1)) {
+                    match rv {
+                        Val::List(v) if v.len() == 4 => Some([
+                            v[0].as_num(&ctx)?,
+                            v[1].as_num(&ctx)?,
+                            v[2].as_num(&ctx)?,
+                            v[3].as_num(&ctx)?,
+                        ]),
+                        _ => {
+                            return Err(format!(
+                                "{ctx}: rect must be a 4-tuple (u0, v0, u1, v1)"
+                            ))
+                        }
+                    }
+                } else {
+                    None
+                };
+                sculta_core::uv::box_uv_project_rect(&mut mesh, scale, rect)
                     .map_err(|e| format!("{ctx}: {e}"))?;
                 Ok(mesh)
+            }
+            "offset" => {
+                let d = kw
+                    .get_any(&["d", "dist", "distance", "offset"])
+                    .or(pos.first())
+                    .ok_or_else(|| format!("{ctx}: missing offset distance"))?
+                    .as_num(&ctx)?;
+                sculta_core::ops::offset_mesh(&mesh, d, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))
             }
             "bevel" => {
                 let kw_sel = kw.get_any(&["edges", "select"]);
@@ -6410,6 +6743,22 @@ impl<'a> Parser<'a> {
                 let tag_filter = kw.get_any(&["faces", "tag"])
                     .map(|v| v.as_str(&ctx))
                     .transpose()?;
+                let base_color_tex = if let Some(tv) =
+                    kw.get_any(&["texture", "map", "base_color_texture"])
+                {
+                    let tp = tv.as_str(&ctx)?;
+                    Some(load_texture_asset(self.scene, tp, &ctx)?)
+                } else {
+                    None
+                };
+                let emissive_tex = if let Some(tv) =
+                    kw.get_any(&["emissive_texture", "emissive_map"])
+                {
+                    let tp = tv.as_str(&ctx)?;
+                    Some(load_texture_asset(self.scene, tp, &ctx)?)
+                } else {
+                    None
+                };
                 let mat = sculta_core::Material {
                     name: mname,
                     color: rgba,
@@ -6420,7 +6769,8 @@ impl<'a> Parser<'a> {
                     transmission: transmission.clamp(0.0, 1.0),
                     ior: ior.clamp(1.0, 3.0),
                     double_sided,
-                    ..Default::default()
+                    base_color_tex,
+                    emissive_tex,
                 };
                 if (pos.len() == 1 || (pos.is_empty() && kw.contains_key("name")))
                     && kw
@@ -7337,6 +7687,67 @@ fn parse_single_imprint_polyline(
             "{ctx}: expected (x, y) or (x, y, z) points, got tuple of length {first_len}"
         ))
     }
+}
+
+fn json_to_val(v: &serde_json::Value, ctx: &str) -> Result<Val, String> {
+    match v {
+        serde_json::Value::Null => Ok(Val::Num(0.0)),
+        serde_json::Value::Bool(b) => Ok(Val::Bool(*b)),
+        serde_json::Value::Number(n) => {
+            let f = n
+                .as_f64()
+                .ok_or_else(|| format!("{ctx}: JSON number out of f64 range"))?;
+            if !f.is_finite() {
+                return Err(format!("{ctx}: non-finite JSON number"));
+            }
+            Ok(Val::Num(f))
+        }
+        serde_json::Value::String(s) => Ok(Val::Str(s.clone())),
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(json_to_val(item, ctx)?);
+            }
+            Ok(Val::List(out))
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (k, val) in map {
+                out.push(Val::List(vec![Val::Str(k.clone()), json_to_val(val, ctx)?]));
+            }
+            Ok(Val::List(out))
+        }
+    }
+}
+
+fn load_texture_asset(
+    scene: &Scene,
+    path_or_key: &str,
+    ctx: &str,
+) -> Result<sculta_core::Texture, String> {
+    let bytes = scene
+        .read_sandboxed_asset_bytes(path_or_key)
+        .map_err(|e| format!("{ctx}: {e}"))?;
+    let mime: &'static str = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else {
+        return Err(format!(
+            "{ctx}: texture '{path_or_key}' must be a PNG or JPEG image (glTF 2.0 core formats)"
+        ));
+    };
+    let name = std::path::Path::new(path_or_key)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path_or_key)
+        .to_string();
+    Ok(sculta_core::Texture {
+        name,
+        mime,
+        data: Arc::from(bytes.into_boxed_slice()),
+        sampler: [0; 4],
+    })
 }
 
 pub fn eval_pipe_typed(scene: &mut Scene, src: &str) -> Result<(), crate::LangError> {

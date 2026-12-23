@@ -6215,3 +6215,158 @@ pub fn convex_hull_points(points: &[Vec3], op_id: u32) -> Result<PolyMesh, Strin
     mesh.add_certificates(true, true);
     Ok(mesh)
 }
+
+/// Shift every vertex along its area-weighted outward vertex normal by `distance` (#779).
+pub fn offset_mesh(mesh: &PolyMesh, distance: f64, _op_id: u32) -> Result<PolyMesh, String> {
+    if !distance.is_finite() {
+        return Err(format!("offset: distance must be finite (got {distance})"));
+    }
+    if mesh.verts.is_empty() || mesh.faces.is_empty() {
+        return Err("offset: empty mesh".into());
+    }
+    let mut vnorms = vec![Vec3::ZERO; mesh.verts.len()];
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let fn_vec = mesh.face_normal(fi);
+        if fn_vec.len_sq() < 1e-18 {
+            continue;
+        }
+        let area = mesh.face_area(fi).max(1e-12);
+        for &vi in &f.verts {
+            vnorms[vi] += fn_vec * area;
+        }
+    }
+    let mut out = mesh.clone();
+    out.surfaces.clear();
+    for f in &mut out.faces {
+        f.surface = None;
+    }
+    for (v, n) in out.verts.iter_mut().zip(&vnorms) {
+        let l = n.len();
+        if l > 1e-12 {
+            *v += *n * (distance / l);
+        }
+    }
+    Ok(out)
+}
+
+/// Project a 2D outline `profile2d` along `ray_dir` onto `target`'s surface and thicken it
+/// by `thickness` along the hit surface normals into a watertight surface-conformed patch (#779).
+pub fn conform_profile_onto_mesh(
+    profile2d: &[(f64, f64)],
+    target: &PolyMesh,
+    ray_dir: Vec3,
+    thickness: f64,
+    offset: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if profile2d.len() < 3 {
+        return Err("conform: 2D profile requires at least 3 points".into());
+    }
+    if !thickness.is_finite() || thickness <= 1e-6 {
+        return Err(format!("conform: thickness must be finite and > 0 (got {thickness})"));
+    }
+    if !offset.is_finite() {
+        return Err(format!("conform: offset must be finite (got {offset})"));
+    }
+    let dir = ray_dir.normalized();
+    if dir.len_sq() < 1e-12 {
+        return Err("conform: projection direction cannot be zero".into());
+    }
+    let bb = target.aabb();
+    if !bb.is_valid() {
+        return Err("conform: target mesh is empty".into());
+    }
+
+    // Build orthonormal plane frame (u_ax, v_ax) perpendicular to `dir`.
+    let up = if dir.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+    let u_ax = up.cross(dir).normalized();
+    let v_ax = dir.cross(u_ax).normalized();
+    let start_dist = bb.size().len().max(1.0) * 2.0;
+    let plane_origin = bb.center() - dir * start_dist;
+
+    // Collect target triangles once.
+    let mut target_tris: Vec<(Vec3, Vec3, Vec3, Vec3)> = Vec::new();
+    for fi in 0..target.faces.len() {
+        for tri in target.triangulate_face(fi) {
+            let (a, b, c) = (target.verts[tri[0]], target.verts[tri[1]], target.verts[tri[2]]);
+            let n = (b - a).cross(c - a);
+            let nl = n.len();
+            if nl > 1e-12 {
+                target_tris.push((a, b, c, n * (1.0 / nl)));
+            }
+        }
+    }
+    if target_tris.is_empty() {
+        return Err("conform: target mesh has no triangles".into());
+    }
+
+    let ray_hit = |orig: Vec3| -> Option<(Vec3, Vec3)> {
+        let mut best_t = f64::INFINITY;
+        let mut best_n = -dir;
+        for &(a, b, c, n) in &target_tris {
+            let e1 = b - a;
+            let e2 = c - a;
+            let h = dir.cross(e2);
+            let det = e1.dot(h);
+            if det.abs() < 1e-12 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let s = orig - a;
+            let u = inv_det * s.dot(h);
+            if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+                continue;
+            }
+            let q = s.cross(e1);
+            let v = inv_det * dir.dot(q);
+            if v < -1e-6 || u + v > 1.0 + 1e-6 {
+                continue;
+            }
+            let t = inv_det * e2.dot(q);
+            if t > 0.0 && t < best_t {
+                best_t = t;
+                best_n = if n.dot(-dir) >= 0.0 { n } else { -n };
+            }
+        }
+        (best_t.is_finite()).then(|| (orig + dir * best_t, best_n))
+    };
+
+    // Ensure CCW 2D outline and triangulate it.
+    let mut poly = profile2d.to_vec();
+    if crate::curves::poly_area_2d(&poly) < 0.0 {
+        poly.reverse();
+    }
+    let idx_list: Vec<usize> = (0..poly.len()).collect();
+    let tris = crate::curves::triangulate_polygon_with_holes_2d(&poly, &idx_list, &[]);
+    if tris.is_empty() {
+        return Err("conform: failed to triangulate 2D profile".into());
+    }
+
+    let mut out = PolyMesh::new();
+    let mut bot_ids = Vec::with_capacity(poly.len());
+    let mut top_ids = Vec::with_capacity(poly.len());
+    for &(px, py) in &poly {
+        let ro = plane_origin + u_ax * px + v_ax * py;
+        let (hit_p, hit_n) = ray_hit(ro).ok_or_else(|| {
+            format!("conform: profile point ({px:.3}, {py:.3}) missed target surface along projection ray")
+        })?;
+        bot_ids.push(out.add_vert(hit_p + hit_n * offset));
+        top_ids.push(out.add_vert(hit_p + hit_n * (offset + thickness)));
+    }
+
+    for [a, b, c] in tris {
+        out.add_face(smallvec![bot_ids[a], bot_ids[c], bot_ids[b]], op_id, Some("bottom"));
+        out.add_face(smallvec![top_ids[a], top_ids[b], top_ids[c]], op_id, Some("top"));
+    }
+    let n = poly.len();
+    for i in 0..n {
+        let ni = (i + 1) % n;
+        out.add_face(
+            smallvec![bot_ids[i], bot_ids[ni], top_ids[ni], top_ids[i]],
+            op_id,
+            Some("side"),
+        );
+    }
+    out.ensure_outward_winding();
+    Ok(out)
+}
