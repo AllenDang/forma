@@ -2740,6 +2740,33 @@ fn append_step_solids(
     if mesh.verts.is_empty() || mesh.faces.is_empty() {
         return Ok(Vec::new());
     }
+    // Collapse sub-STEP-precision micro-edges on a temporary copy before lifting or emitting
+    // planar facets so OpenCASCADE and STEP importers never encounter zero-area faces (#358).
+    let char_len = mesh.aabb().size().len().max(1e-6);
+    let min_edge_tol = (char_len * 1e-7).clamp(1e-7, 1e-5);
+    let min_edge_sq = min_edge_tol * min_edge_tol;
+    let has_micro_feature = mesh.faces.iter().enumerate().any(|(fi, f)| {
+        let n = f.verts.len();
+        let short_edge = (0..n).any(|i| {
+            let a = f.verts[i];
+            let b = f.verts[(i + 1) % n];
+            a != b && (mesh.verts[b] - mesh.verts[a]).len_sq() < min_edge_sq
+        });
+        short_edge || mesh.face_area(fi) < min_edge_sq
+    });
+    let cleaned_copy;
+    let mesh = if has_micro_feature {
+        let mut c = mesh.clone();
+        c.weld_and_clean(min_edge_tol);
+        if crate::MeshInvariants::compute(&c).is_valid_solid() && !c.faces.is_empty() {
+            cleaned_copy = c;
+            &cleaned_copy
+        } else {
+            mesh
+        }
+    } else {
+        mesh
+    };
     let shells: Vec<_> = crate::boolean::connected_face_groups(mesh)
         .into_iter()
         .map(|faces| StepShell::new(mesh, faces))
