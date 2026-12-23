@@ -3576,7 +3576,14 @@ impl<'a> Parser<'a> {
                     &ctx,
                 )?;
                 let segs = resolve_circular_segs(self.scene, "cyl", r, segs_req, 3, 128);
-                let mut m = sculta_core::primitives::make_cylinder(r, h, segs, op_id);
+                let max_segs = if self.scene.chord_tol().is_some() {
+                    sculta_core::primitives::MAX_CHORD_SEGS
+                } else {
+                    128
+                };
+                let mut m = sculta_core::primitives::make_cylinder_with_max_segs(
+                    r, h, segs, max_segs, op_id,
+                );
                 orient_along_axis(&mut m, kw.get("axis").or_else(|| pos.get(3)), &ctx)?;
                 m
             }
@@ -3597,7 +3604,14 @@ impl<'a> Parser<'a> {
                 let segs_req =
                     whole_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, &ctx)?;
                 let segs = resolve_circular_segs(self.scene, "cone", r0.max(r1), segs_req, 3, 128);
-                let mut m = sculta_core::primitives::make_cone(r0, r1, h, segs, op_id);
+                let max_segs = if self.scene.chord_tol().is_some() {
+                    sculta_core::primitives::MAX_CHORD_SEGS
+                } else {
+                    128
+                };
+                let mut m = sculta_core::primitives::make_cone_with_max_segs(
+                    r0, r1, h, segs, max_segs, op_id,
+                );
                 orient_along_axis(&mut m, kw.get("axis"), &ctx)?;
                 m
             }
@@ -3619,7 +3633,17 @@ impl<'a> Parser<'a> {
                     }
                     None => (segs / 2).max(12),
                 };
-                sculta_core::primitives::make_sphere(r, segs, rings, op_id)
+                let (max_u, max_v) = if self.scene.chord_tol().is_some() {
+                    (
+                        sculta_core::primitives::MAX_CHORD_SEGS,
+                        sculta_core::primitives::MAX_CHORD_SEGS / 2,
+                    )
+                } else {
+                    (96, 48)
+                };
+                sculta_core::primitives::make_sphere_with_max_segs(
+                    r, segs, rings, max_u, max_v, op_id,
+                )
             }
             "icosphere" => {
                 let r = get_num_any(0, &["r", "radius"], None)?;
@@ -3643,7 +3667,17 @@ impl<'a> Parser<'a> {
                     }
                     None => (segs / 2).max(12),
                 };
-                sculta_core::primitives::make_torus(maj, min, segs, rings, op_id)
+                let (max_maj, max_min) = if self.scene.chord_tol().is_some() {
+                    (
+                        sculta_core::primitives::MAX_CHORD_SEGS,
+                        sculta_core::primitives::MAX_CHORD_SEGS / 2,
+                    )
+                } else {
+                    (96, 48)
+                };
+                sculta_core::primitives::make_torus_with_max_segs(
+                    maj, min, segs, rings, max_maj, max_min, op_id,
+                )
             }
             "revolve" => {
                 let prof_val = kw
@@ -3653,10 +3687,17 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing profile list"))?;
                 let prof = prof_val.as_vec2_list(&ctx)?;
-                let segs = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
-                warn_if_clamped(self.scene, "revolve", "segs", segs, 3, 128);
-                let (mesh, warning) = sculta_core::primitives::make_revolve_with_warning(&prof, segs, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
+                let segs_req = whole_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, &ctx)?;
+                let max_r = prof.iter().map(|&(r, _)| r.abs()).fold(0.0_f64, f64::max);
+                let segs = resolve_circular_segs(self.scene, "revolve", max_r, segs_req, 3, 128);
+                let max_segs = if self.scene.chord_tol().is_some() {
+                    sculta_core::primitives::MAX_CHORD_SEGS
+                } else {
+                    128
+                };
+                let (mesh, warning) =
+                    sculta_core::primitives::make_revolve_with_max_segs(&prof, segs, max_segs, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
                 if let Some(msg) = warning {
                     self.scene.push_warning(format!("line {line}: {msg}"));
                 }
@@ -3777,10 +3818,17 @@ impl<'a> Parser<'a> {
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
                 let r_in = get_num_any(1, &["r_in", "ri", "inner"], None)?;
                 let h = get_num_any(2, &["h", "height", "len", "length"], None)?;
-                let segs = whole_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, &ctx)?;
-                warn_if_clamped(self.scene, "pipe", "segs", segs, 3, 128);
-                let mut m = sculta_core::primitives::make_pipe(r_out, r_in, h, segs, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))?;
+                let segs_req = whole_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, &ctx)?;
+                let segs = resolve_circular_segs(self.scene, "pipe", r_out, segs_req, 3, 128);
+                let max_segs = if self.scene.chord_tol().is_some() {
+                    sculta_core::primitives::MAX_CHORD_SEGS
+                } else {
+                    128
+                };
+                let mut m = sculta_core::primitives::make_pipe_with_max_segs(
+                    r_out, r_in, h, segs, max_segs, op_id,
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?;
                 orient_along_axis(&mut m, kw.get("axis").or_else(|| pos.get(4)), &ctx)?;
                 m
             }

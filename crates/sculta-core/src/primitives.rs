@@ -51,7 +51,18 @@ pub fn make_box(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
 /// Regular N-sided prism (or cylinder when segs is large) aligned with Z, centered at origin.
 /// Vertices start at angle 0 (+X), so a 6-sided prism has X in [-r, r] and Y in [-0.866r, 0.866r].
 pub fn make_cylinder(radius: f64, height: f64, segs: usize, op_id: u32) -> PolyMesh {
-    make_cone(radius, radius, height, segs, op_id)
+    make_cone_with_max_segs(radius, radius, height, segs, 128, op_id)
+}
+
+/// Cylinder with an explicit upper segment cap (used by `#880` chord-tolerance refinement).
+pub fn make_cylinder_with_max_segs(
+    radius: f64,
+    height: f64,
+    segs: usize,
+    max_segs: usize,
+    op_id: u32,
+) -> PolyMesh {
+    make_cone_with_max_segs(radius, radius, height, segs, max_segs, op_id)
 }
 
 /// Hard upper segment cap when refining circular primitives for a geometric chord error budget (#880).
@@ -85,7 +96,19 @@ pub fn segs_for_chord_tol(
 
 /// Cone or frustum aligned with Z, centered at origin (z in [-h/2, +h/2]).
 pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -> PolyMesh {
-    let segs = segs.clamp(3, MAX_CHORD_SEGS);
+    make_cone_with_max_segs(r_bot, r_top, height, segs, 128, op_id)
+}
+
+/// Cone or frustum with an explicit upper segment cap (used by `#880` chord-tolerance refinement).
+pub fn make_cone_with_max_segs(
+    r_bot: f64,
+    r_top: f64,
+    height: f64,
+    segs: usize,
+    max_segs: usize,
+    op_id: u32,
+) -> PolyMesh {
+    let segs = segs.clamp(3, max_segs.clamp(3, MAX_CHORD_SEGS));
     let hz = height * 0.5;
     let mut m = PolyMesh::new();
 
@@ -238,11 +261,23 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
 
 /// UV sphere centered at origin.
 pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> PolyMesh {
+    make_sphere_with_max_segs(radius, u_segs, v_segs, 96, 48, op_id)
+}
+
+/// UV sphere with explicit upper segment caps (used by `#880` chord-tolerance refinement).
+pub fn make_sphere_with_max_segs(
+    radius: f64,
+    u_segs: usize,
+    v_segs: usize,
+    max_u_segs: usize,
+    max_v_segs: usize,
+    op_id: u32,
+) -> PolyMesh {
     if !radius.is_finite() || radius <= 1e-9 {
         return PolyMesh::new();
     }
-    let u_segs = u_segs.clamp(4, MAX_CHORD_SEGS);
-    let v_segs = v_segs.clamp(3, MAX_CHORD_SEGS / 2);
+    let u_segs = u_segs.clamp(4, max_u_segs.clamp(4, MAX_CHORD_SEGS));
+    let v_segs = v_segs.clamp(3, max_v_segs.clamp(3, MAX_CHORD_SEGS / 2));
     let mut m = PolyMesh::new();
     let south = m.add_vert(Vec3::new(0.0, 0.0, -radius));
     let north = m.add_vert(Vec3::new(0.0, 0.0, radius));
@@ -411,11 +446,24 @@ pub fn validate_torus_radii(major: f64, minor: f64) -> Result<(), String> {
 
 /// Torus centered at the origin in the XY plane. Invalid radii yield an empty mesh.
 pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usize, op_id: u32) -> PolyMesh {
+    make_torus_with_max_segs(major_r, minor_r, major_segs, minor_segs, 96, 48, op_id)
+}
+
+/// Torus with explicit upper segment caps (used by `#880` chord-tolerance refinement).
+pub fn make_torus_with_max_segs(
+    major_r: f64,
+    minor_r: f64,
+    major_segs: usize,
+    minor_segs: usize,
+    max_major_segs: usize,
+    max_minor_segs: usize,
+    op_id: u32,
+) -> PolyMesh {
     if validate_torus_radii(major_r, minor_r).is_err() {
         return PolyMesh::new();
     }
-    let major_segs = major_segs.clamp(3, MAX_CHORD_SEGS);
-    let minor_segs = minor_segs.clamp(3, MAX_CHORD_SEGS / 2);
+    let major_segs = major_segs.clamp(3, max_major_segs.clamp(3, MAX_CHORD_SEGS));
+    let minor_segs = minor_segs.clamp(3, max_minor_segs.clamp(3, MAX_CHORD_SEGS / 2));
     let mut m = PolyMesh::new();
     let mut rings = Vec::with_capacity(major_segs);
     for i in 0..major_segs {
@@ -504,6 +552,16 @@ pub fn make_revolve_with_warning(
     segs: usize,
     op_id: u32,
 ) -> Result<(PolyMesh, Option<String>), String> {
+    make_revolve_with_max_segs(profile, segs, 128, op_id)
+}
+
+/// Like [`make_revolve_with_warning`], with an explicit upper segment cap (#880).
+pub fn make_revolve_with_max_segs(
+    profile: &[(f64, f64)],
+    segs: usize,
+    max_segs: usize,
+    op_id: u32,
+) -> Result<(PolyMesh, Option<String>), String> {
     if profile.len() < 2 {
         return Err("revolve profile requires at least 2 (r, z) points".into());
     }
@@ -515,7 +573,7 @@ pub fn make_revolve_with_warning(
             "revolve: profile point {i} ({r}, {z}) has a negative radius; radii must be >= 0 (the profile is (r, z) on one side of the axis)"
         ));
     }
-    let segs = segs.clamp(3, MAX_CHORD_SEGS);
+    let segs = segs.clamp(3, max_segs.clamp(3, MAX_CHORD_SEGS));
     // Clean consecutive duplicates and build explicit list starting/ending at r=0 if needed
     let mut pts: Vec<(f64, f64)> = Vec::new();
     for &(r, z) in profile {
@@ -1384,13 +1442,25 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
 /// Hollow cylinder / pipe aligned with Z, centered at origin (`z in [-h/2, +h/2]`).
 /// Exact genus=1 manifold topology with zero booleans required.
 pub fn make_pipe(r_out: f64, r_in: f64, height: f64, segs: usize, op_id: u32) -> Result<PolyMesh, String> {
+    make_pipe_with_max_segs(r_out, r_in, height, segs, 128, op_id)
+}
+
+/// Hollow cylinder / pipe with an explicit upper segment cap (#880).
+pub fn make_pipe_with_max_segs(
+    r_out: f64,
+    r_in: f64,
+    height: f64,
+    segs: usize,
+    max_segs: usize,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if r_out <= 1e-6 || r_in <= 1e-6 || r_in >= r_out - 1e-6 {
         return Err(format!("pipe requires 0 < r_in ({r_in}) < r_out ({r_out})"));
     }
     if height <= 1e-6 {
         return Err("pipe height must be positive".into());
     }
-    let segs = segs.clamp(3, MAX_CHORD_SEGS);
+    let segs = segs.clamp(3, max_segs.clamp(3, MAX_CHORD_SEGS));
     let hz = height * 0.5;
     let mut m = PolyMesh::new();
     let mut ob = Vec::with_capacity(segs);
