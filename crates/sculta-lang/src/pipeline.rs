@@ -45,6 +45,7 @@ enum Tok {
     Plus,
     Minus,
     Star,
+    StarStar,
     Percent,
     Slash,
     SlashSlash,
@@ -74,6 +75,7 @@ impl Tok {
             Tok::Plus => "'+'".into(),
             Tok::Minus => "'-'".into(),
             Tok::Star => "'*'".into(),
+            Tok::StarStar => "'**'".into(),
             Tok::Percent => "'%'".into(),
             Tok::Slash => "'/'".into(),
             Tok::SlashSlash => "'//'".into(),
@@ -216,8 +218,13 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 i += 1;
             }
             '*' => {
-                out.push((Tok::Star, line));
-                i += 1;
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    out.push((Tok::StarStar, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Star, line));
+                    i += 1;
+                }
             }
             '/' => {
                 if i + 1 < chars.len() && chars[i + 1] == '/' {
@@ -730,6 +737,22 @@ fn warn_if_clamped(
     }
 }
 
+fn warn_if_clamped_f64(
+    scene: &mut Scene,
+    op: &str,
+    param: &str,
+    requested: f64,
+    lo: f64,
+    hi: f64,
+) {
+    if requested.is_finite() && (requested < lo || requested > hi) {
+        let clamped = requested.clamp(lo, hi);
+        scene.push_warning(format!(
+            "{op}: {param}={requested} clamped to {clamped} (supported range {lo}..={hi})"
+        ));
+    }
+}
+
 fn warn_if_outside_range(
     scene: &mut Scene,
     ctx: &str,
@@ -779,6 +802,8 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "atan2" => 2,
         "floor" | "ceil" | "round" => 1,
         "pow" | "rand" => 2,
+        "noise" => 4,
+        "scatter" => 4,
         "clamp" => 3,
         "len" | "sum" => 1,
         "range" => 3,
@@ -821,7 +846,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "text3d" | "text" => 3,
         "gear" => 5,
         "load_scene" | "load_solid" => 2,
-        "load" | "import" => 2,
+        "load" | "import" => 3,
         "pivot" | "group" => 2,
         "smooth" => 3,
         "flat" => 1,
@@ -863,7 +888,8 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "tangents" => 3,
         "decal_anchor" | "anchor" => 6,
         "vcolor" | "bake_color" => 1,
-        "solidify" | "deform" | "bisect" => 3,
+        "solidify" | "deform" | "bisect" => 5,
+        "intent" => 4,
         "imprint" => 2,
         "grid_on" => 5,
         _ => return None,
@@ -1007,6 +1033,8 @@ const CALL_NAMES: &[&str] = &[
     "clamp",
     "pow",
     "rand",
+    "noise",
+    "scatter",
     "len",
     "sum",
 ];
@@ -1074,6 +1102,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "grid_on",
     "pivot",
     "group",
+    "intent",
 ];
 
 /// Render commands can look like typos for unrelated functions such as `sin`.
@@ -1167,6 +1196,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "clamp" => &["x", "lo", "hi"],
         "pow" => &["base", "exp"],
         "rand" => &["i", "seed"],
+        "noise" => &["x", "y", "z", "seed"],
+        "scatter" => &["part", "mesh", "p", "count", "n", "seed", "faces", "tag"],
         "len" | "sum" => &["xs", "list"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &[
@@ -1228,7 +1259,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
         "load_scene" => &["path", "yup", "frames"],
         "load_solid" => &["path", "yup"],
-        "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
+        "load" | "import" => &["path", "file", "yup", "union", "rot", "rotate", "at", "center", "z0"],
         "pivot" => &["mode", "at"],
         "smooth" => &["angle", "weighted"],
         "flat" => &[],
@@ -1290,20 +1321,22 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "pivot" => &["mode", "at"],
         "solidify" => &["t", "thickness", "offset", "open_top"],
         "deform" => &[
-            "mode", "axis", "path", "corners", "angle", "factor", "subdivs",
+            "mode", "axis", "path", "corners", "angle", "factor", "subdivs", "amount", "amp",
+            "scale", "octaves", "seed",
         ],
         "unwrap" | "uv" => &["angle", "margin"],
         "tangents" => &["mode", "origin", "at", "axis"],
         "decal_anchor" | "anchor" => &["name", "size", "at", "origin", "normal", "up", "mode"],
         "vcolor" | "bake_color" => &[
-            "color", "low", "high", "axis", "sun", "shadow", "ambient", "steps", "ao", "faces",
-            "multiply",
+            "color", "low", "high", "ramp", "axis", "sun", "shadow", "ambient", "steps", "ao",
+            "faces", "multiply",
         ],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "imprint" => &["curves", "curve", "profile", "text", "faces", "tag", "closed"],
         "grid_on" => &["faces", "face", "sel", "tag", "du", "u", "dv", "v", "w", "width", "d", "depth", "t", "thickness", "origin", "at", "offset"],
         "group" => &["path", "name", "pivot"],
+        "intent" => &["kind", "tag", "intent"],
         _ => return None,
     })
 }
@@ -2200,10 +2233,24 @@ impl<'a> Parser<'a> {
             self.bump();
             self.parse_unary()
         } else {
-            self.parse_postfix()
+            self.parse_power()
         };
         self.leave();
         res
+    }
+
+    fn parse_power(&mut self) -> Result<Val, String> {
+        let lhs = self.parse_postfix()?;
+        if matches!(self.peek(), Tok::StarStar) {
+            let line = self.line();
+            self.bump();
+            let rhs = self.parse_unary()?;
+            let ctx = format!("line {line}: '**'");
+            let a = lhs.as_num(&ctx)?;
+            let b = rhs.as_num(&ctx)?;
+            return Ok(Val::Num(check_finite(a.powf(b), &ctx)?));
+        }
+        Ok(lhs)
     }
 
     fn parse_postfix(&mut self) -> Result<Val, String> {
@@ -2933,6 +2980,59 @@ impl<'a> Parser<'a> {
                 let seed = rand_arg(get_num(1, "seed", Some(0.0))?, "seed", &ctx)?;
                 return Ok(Val::Num(seeded_rand(i, seed)));
             }
+            "noise" => {
+                let x = get_num(0, "x", None)?;
+                let y = get_num(1, "y", Some(0.0))?;
+                let z = get_num(2, "z", Some(0.0))?;
+                let seed = rand_arg(get_num(3, "seed", Some(0.0))?, "seed", &ctx)?;
+                return finite_result(
+                    sculta_core::deform::noise3(x, y, z, seed as u64),
+                    &ctx,
+                );
+            }
+            "scatter" => {
+                let target_val = kw
+                    .get("part")
+                    .or_else(|| kw.get("mesh"))
+                    .or_else(|| kw.get("p"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing part/mesh argument"))?;
+                let target_mesh = target_val.as_mesh(&ctx)?;
+                let count = whole_count(
+                    kw.get("count")
+                        .or_else(|| kw.get("n"))
+                        .or_else(|| pos.get(1))
+                        .ok_or(format!("{ctx}: missing point count"))?
+                        .as_num(&ctx)?,
+                    &ctx,
+                )?;
+                if count > MAX_BATCH_POINTS {
+                    return Err(format!(
+                        "{ctx}: scatter count {count} exceeds limit ({MAX_BATCH_POINTS})"
+                    ));
+                }
+                let seed = rand_arg(get_num(2, "seed", Some(0.0))?, "seed", &ctx)?;
+                let sel = if let Some(fv) = kw.get("faces").or_else(|| kw.get("tag")).or_else(|| pos.get(3)) {
+                    Some(
+                        FaceSelector::parse_simple(fv.as_str(&ctx)?)
+                            .map_err(|e| format!("{ctx}: {e}"))?,
+                    )
+                } else {
+                    None
+                };
+                let pts = sculta_core::ops::scatter_points(
+                    &target_mesh,
+                    count,
+                    seed as u64,
+                    sel.as_ref(),
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::List(
+                    pts.into_iter()
+                        .map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]))
+                        .collect(),
+                ));
+            }
             "len" | "sum" => {
                 // Both keyword aliases name the same input as position zero.
                 if pos.len() + kw.len() > 1 {
@@ -3185,8 +3285,16 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("name"))
                     .ok_or(format!("{ctx}: missing unit name (m, cm, mm, um, in, ft)"))?
                     .as_str(&ctx)?;
-                self.scene.unit =
+                let parsed =
                     sculta_core::Unit::parse(name).map_err(|e| format!("{ctx}: {e}"))?;
+                if (self.scene.last_part_name().is_some() || self.scene.total_instance_count() > 0)
+                    && self.scene.unit != parsed
+                {
+                    self.scene.push_warning(format!(
+                        "units(\"{name}\"): unit metadata changed after parts were created; existing geometry is not rescaled"
+                    ));
+                }
+                self.scene.unit = parsed;
                 return Ok(Val::Bool(true));
             }
             "chord_tol" => {
@@ -3532,7 +3640,7 @@ impl<'a> Parser<'a> {
             | "pattern_linear" | "pattern_radial" | "array" | "radial" | "mat" | "material"
             | "color" | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
             | "unwrap" | "uv" | "tangents" | "decal_anchor" | "anchor" | "vcolor"
-            | "bake_color" | "remesh" | "bisect" | "imprint" | "grid_on" | "pivot" => {
+            | "bake_color" | "remesh" | "bisect" | "imprint" | "grid_on" | "pivot" | "intent" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -4238,11 +4346,21 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?;
+                let do_union = kw
+                    .get("union")
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
                 let mut warnings = sculta_core::import::GlbImportWarnings::default();
-                let mesh = self.scene.load_asset_mesh_with_warnings(path_or_key, yup, &mut warnings)
+                let mut mesh = self.scene.load_asset_mesh_with_warnings(path_or_key, yup, &mut warnings)
                     .map_err(|e| format!("{ctx}: {e}"))?;
                 if let Some(w) = warnings.message() {
                     self.scene.push_warning(format!("{ctx}: {w}"));
+                }
+                if do_union {
+                    mesh = sculta_core::boolean::union_components(&mesh, op_id)
+                        .map_err(|e| format!("{ctx}: union failed: {e}"))?;
                 }
                 mesh
             }
@@ -5671,9 +5789,14 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(true);
+                if cnt > 256 {
+                    self.scene.push_warning(format!(
+                        "array: count={cnt} clamped to 256 (supported range 1..=256)"
+                    ));
+                }
                 sculta_core::ops::array_linear_bounded(
                     &mesh,
-                    cnt,
+                    cnt.min(256),
                     step,
                     u,
                     self.scene.max_faces_per_part,
@@ -5709,9 +5832,14 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(true);
+                if cnt > 256 {
+                    self.scene.push_warning(format!(
+                        "radial: count={cnt} clamped to 256 (supported range 1..=256)"
+                    ));
+                }
                 sculta_core::ops::array_radial_ex_bounded(
                     &mesh,
-                    cnt,
+                    cnt.min(256),
                     radius,
                     axis,
                     u,
@@ -5732,7 +5860,14 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("target_faces"))
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
-                    .map(|x| x.max(4.0) as usize);
+                    .map(|x| {
+                        if x.is_finite() && x < 4.0 {
+                            self.scene.push_warning(format!(
+                                "decimate: faces={x} clamped to 4 (minimum)"
+                            ));
+                        }
+                        x.max(4.0) as usize
+                    });
                 sculta_core::ops::decimate_mesh(&mesh, ratio, target_faces, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))
             }
@@ -5749,6 +5884,7 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(true);
+                warn_if_clamped_f64(self.scene, "smooth", "angle", angle, 0.0, 180.0);
                 mesh.smooth_angle_deg = Some(angle.clamp(0.0, 180.0));
                 mesh.weighted_normals = weighted;
                 Ok(mesh)
@@ -5767,6 +5903,42 @@ impl<'a> Parser<'a> {
                         "{ctx}: missing pivot (\"origin\", \"center\", \"base\" or (x, y, z))"
                     ))?;
                 mesh.pivot = Some(v.as_pivot(&ctx)?);
+                Ok(mesh)
+            }
+            "intent" => {
+                let mut labels: Vec<String> = Vec::new();
+                for v in &pos {
+                    match v {
+                        Val::List(items) => {
+                            for item in items {
+                                labels.push(item.as_str(&ctx)?.to_string());
+                            }
+                        }
+                        other => labels.push(other.as_str(&ctx)?.to_string()),
+                    }
+                }
+                if let Some(kv) = kw
+                    .get("kind")
+                    .or_else(|| kw.get("tag"))
+                    .or_else(|| kw.get("intent"))
+                {
+                    match kv {
+                        Val::List(items) => {
+                            for item in items {
+                                labels.push(item.as_str(&ctx)?.to_string());
+                            }
+                        }
+                        other => labels.push(other.as_str(&ctx)?.to_string()),
+                    }
+                }
+                if labels.is_empty() {
+                    return Err(format!(
+                        "{ctx}: missing intent (\"seated\", \"reveal\", \"display\", or \"sheet\")"
+                    ));
+                }
+                for label in &labels {
+                    mesh.add_intent(label).map_err(|e| format!("{ctx}: {e}"))?;
+                }
                 Ok(mesh)
             }
             "solidify" => {
@@ -5807,6 +5979,7 @@ impl<'a> Parser<'a> {
                     "lattice" => Some(&["mode", "corners"]),
                     "bend" | "twist" => Some(&["mode", "axis", "angle"]),
                     "taper" => Some(&["mode", "axis", "factor"]),
+                    "noise" => Some(&["mode", "amount", "scale", "octaves", "seed"]),
                     _ => None,
                 };
                 if let Some(slots) = slots {
@@ -5850,6 +6023,46 @@ impl<'a> Parser<'a> {
                         })?;
                         sculta_core::deform::deform_lattice(&mesh, &corners, op_id)
                             .map_err(|e| format!("{ctx}: {e}"))
+                    }
+                    "noise" => {
+                        let amount = kw
+                            .get("amount")
+                            .or_else(|| kw.get("amp"))
+                            .or_else(|| pos.get(1))
+                            .ok_or(format!("{ctx}: deform('noise') missing amount="))?
+                            .as_num(&ctx)?;
+                        let scale = kw
+                            .get("scale")
+                            .or_else(|| pos.get(2))
+                            .map(|v| v.as_num(&ctx))
+                            .transpose()?
+                            .unwrap_or(1.0);
+                        let octaves = whole_count(
+                            kw.get("octaves")
+                                .or_else(|| pos.get(3))
+                                .map(|v| v.as_num(&ctx))
+                                .transpose()?
+                                .unwrap_or(4.0),
+                            &ctx,
+                        )?;
+                        let seed = rand_arg(
+                            kw.get("seed")
+                                .or_else(|| pos.get(4))
+                                .map(|v| v.as_num(&ctx))
+                                .transpose()?
+                                .unwrap_or(0.0),
+                            "seed",
+                            &ctx,
+                        )?;
+                        sculta_core::deform::deform_noise(
+                            &mesh,
+                            amount,
+                            scale,
+                            octaves,
+                            seed as u64,
+                            op_id,
+                        )
+                        .map_err(|e| format!("{ctx}: {e}"))
                     }
                     _ => {
                         let axis = axis_letter(kw.get("axis").or_else(|| pos.get(1)), &ctx)?;
@@ -5982,6 +6195,35 @@ impl<'a> Parser<'a> {
                     return Err(format!(
                         "{ctx}: gradient requires both low= and high= colors"
                     ));
+                }
+                if let Some(rv) = kw.get("ramp") {
+                    if params.low.is_some() || params.high.is_some() {
+                        return Err(format!("{ctx}: use ramp= or low=/high=, not both"));
+                    }
+                    let Val::List(items) = rv else {
+                        return Err(format!(
+                            "{ctx}: ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]"
+                        ));
+                    };
+                    let mut stops = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Val::List(pair) = item else {
+                            return Err(format!(
+                                "{ctx}: ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]"
+                            ));
+                        };
+                        if pair.len() != 2 {
+                            return Err(format!(
+                                "{ctx}: ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]"
+                            ));
+                        }
+                        let stop_pos = pair[0].as_num(&ctx)?;
+                        let col = pair[1].as_rgba(&ctx)?;
+                        warn_if_outside_unit(self.scene, &ctx, "ramp", &col[..3]);
+                        warn_if_outside_unit(self.scene, &ctx, "alpha", &col[3..]);
+                        stops.push((stop_pos, col));
+                    }
+                    params.ramp = Some(stops);
                 }
                 if let Some(axv) = kw.get("axis") {
                     let s = axv.as_str(&ctx)?;

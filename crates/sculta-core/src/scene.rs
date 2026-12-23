@@ -3409,6 +3409,7 @@ impl Scene {
                 name,
                 &entry.inv,
                 entry.mesh.placement_count,
+                &entry.mesh.intents,
                 || entry.sealed_cavities(),
                 total_objs,
                 opts,
@@ -3445,6 +3446,7 @@ impl Scene {
                     inst_name,
                     &inv,
                     first.mesh.placement_count,
+                    &first.mesh.intents,
                     cavities,
                     total_objs,
                     opts,
@@ -3599,20 +3601,46 @@ impl Scene {
                 });
             }
             match kind {
-                ContactKind::Intersecting => findings.push(LintFinding {
-                    severity: LintSeverity::Warn,
-                    code: "PART_INTERSECTION".into(),
-                    part: format!("{}<->{}", a.name, b.name),
-                    message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
-                }),
-                ContactKind::NearGap => findings.push(LintFinding {
-                    severity: LintSeverity::Warn,
-                    code: "GRAZING_GAP".into(),
-                    part: format!("{}<->{}", a.name, b.name),
-                    message: format!(
-                        "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
-                    ),
-                }),
+                ContactKind::Intersecting => {
+                    let intended = a.source.intents.contains("seated")
+                        || b.source.intents.contains("seated");
+                    if intended {
+                        findings.push(LintFinding {
+                            severity: LintSeverity::Info,
+                            code: "PART_INTERSECTION".into(),
+                            part: format!("{}<->{}", a.name, b.name),
+                            message: "parts volumetrically interpenetrate (intended: seated)".into(),
+                        });
+                    } else {
+                        findings.push(LintFinding {
+                            severity: LintSeverity::Warn,
+                            code: "PART_INTERSECTION".into(),
+                            part: format!("{}<->{}", a.name, b.name),
+                            message: "parts volumetrically interpenetrate (add clearance or boolean-union)".into(),
+                        });
+                    }
+                }
+                ContactKind::NearGap => {
+                    let intended = a.source.intents.contains("reveal")
+                        || b.source.intents.contains("reveal");
+                    if intended {
+                        findings.push(LintFinding {
+                            severity: LintSeverity::Info,
+                            code: "GRAZING_GAP".into(),
+                            part: format!("{}<->{}", a.name, b.name),
+                            message: format!("micro-gap (min_dist={dist:.5}; intended: reveal)"),
+                        });
+                    } else {
+                        findings.push(LintFinding {
+                            severity: LintSeverity::Warn,
+                            code: "GRAZING_GAP".into(),
+                            part: format!("{}<->{}", a.name, b.name),
+                            message: format!(
+                                "unintended micro-gap (min_dist={dist:.5}); seat flush with on()/align() or widen clearance"
+                            ),
+                        });
+                    }
+                }
                 ContactKind::FlushContact | ContactKind::Disjoint => {}
             }
         }
@@ -3631,8 +3659,11 @@ impl Scene {
             });
         }
 
+        let clean = !findings
+            .iter()
+            .any(|f| f.severity == LintSeverity::Warn || !f.message.contains("intended:"));
         LintReport {
-            clean: findings.is_empty(),
+            clean,
             findings,
             contacts,
         }

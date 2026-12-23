@@ -4526,6 +4526,9 @@ pub struct VColorParams {
     pub low: Option<[f32; 4]>,
     /// Optional gradient high-end color (display sRGB + alpha) along `axis`.
     pub high: Option<[f32; 4]>,
+    /// Optional height/axis color ramp stops `(position_in_model_units, rgba)` sorted non-decreasing (#464).
+    /// Mutually exclusive with `low`/`high`.
+    pub ramp: Option<Vec<(f64, [f32; 4])>>,
     /// Gradient axis: `0` = X, `1` = Y, `2` = Z (default `2`).
     pub axis: usize,
     /// Optional directional light vector for baked shading (normalized internally).
@@ -4549,6 +4552,7 @@ impl Default for VColorParams {
             color: None,
             low: None,
             high: None,
+            ramp: None,
             axis: 2,
             sun: None,
             shadow: None,
@@ -4581,6 +4585,34 @@ pub fn op_vcolor(mesh: &PolyMesh, params: &VColorParams) -> Result<PolyMesh, Str
     }
     if params.steps == 1 {
         return Err("vcolor: steps must be 0 (smooth) or >= 2 (toon bands)".into());
+    }
+    if let Some(stops) = &params.ramp {
+        if params.low.is_some() || params.high.is_some() {
+            return Err("vcolor: use ramp= or low=/high=, not both".into());
+        }
+        if stops.len() < 2 {
+            return Err(format!(
+                "vcolor: ramp needs at least 2 stops (got {})",
+                stops.len()
+            ));
+        }
+        for (idx, &(pos, col)) in stops.iter().enumerate() {
+            if !pos.is_finite() {
+                return Err(format!("vcolor: ramp stop {} position is not finite", idx + 1));
+            }
+            if !col.iter().all(|c| c.is_finite()) {
+                return Err(format!("vcolor: ramp stop {} color is not finite", idx + 1));
+            }
+            if idx > 0 && pos < stops[idx - 1].0 {
+                return Err(format!(
+                    "vcolor: ramp positions must not decrease (stop {} at {} is below stop {} at {})",
+                    idx + 1,
+                    pos,
+                    idx,
+                    stops[idx - 1].0
+                ));
+            }
+        }
     }
 
     let do_shade = params.sun.is_some() || params.steps >= 2 || params.shadow.is_some();
@@ -4653,8 +4685,55 @@ pub fn op_vcolor(mesh: &PolyMesh, params: &VColorParams) -> Result<PolyMesh, Str
                 .copied()
                 .unwrap_or(face_n);
 
-            // 1. Base color: gradient (low..high) > explicit color > existing corner color > white
-            let mut rgba = if let (Some(lo_c), Some(hi_c)) = (params.low, params.high) {
+            // 1. Base color: ramp > gradient (low..high) > explicit color > existing corner color > white
+            let mut rgba = if let Some(stops) = &params.ramp {
+                let coord = match params.axis {
+                    0 => p.x,
+                    1 => p.y,
+                    _ => p.z,
+                };
+                if coord <= stops[0].0 {
+                    // For a sharp stop right at stops[0].0, pick the last stop sharing stops[0].0 if coord == stops[0].0
+                    if coord < stops[0].0 {
+                        stops[0].1
+                    } else {
+                        let mut c = stops[0].1;
+                        for &(sp, sc) in stops.iter().skip(1) {
+                            if sp == stops[0].0 {
+                                c = sc;
+                            } else {
+                                break;
+                            }
+                        }
+                        c
+                    }
+                } else if coord >= stops[stops.len() - 1].0 {
+                    stops[stops.len() - 1].1
+                } else {
+                    let mut chosen = stops[stops.len() - 1].1;
+                    for w in stops.windows(2) {
+                        let (p0, c0) = w[0];
+                        let (p1, c1) = w[1];
+                        if coord >= p0 && coord <= p1 {
+                            if (p1 - p0).abs() <= 1e-15 {
+                                chosen = c1;
+                            } else {
+                                let t = ((coord - p0) / (p1 - p0)).clamp(0.0, 1.0) as f32;
+                                chosen = [
+                                    c0[0] + (c1[0] - c0[0]) * t,
+                                    c0[1] + (c1[1] - c0[1]) * t,
+                                    c0[2] + (c1[2] - c0[2]) * t,
+                                    c0[3] + (c1[3] - c0[3]) * t,
+                                ];
+                            }
+                            if coord < p1 {
+                                break;
+                            }
+                        }
+                    }
+                    chosen
+                }
+            } else if let (Some(lo_c), Some(hi_c)) = (params.low, params.high) {
                 let coord = match params.axis {
                     0 => p.x,
                     1 => p.y,
@@ -5889,4 +5968,72 @@ pub fn grid_on_faces(
         "grid_on: no grid bars intersected the selected face(s) (adjust 'du'/'dv' or 'origin')"
             .into()
     })
+}
+
+/// Deterministically sample `count` area-weighted 3D points on the mesh surface (optionally
+/// filtered by `selector`), suitable for passing to `inst(..., at=...)` (#463).
+pub fn scatter_points(
+    mesh: &PolyMesh,
+    count: usize,
+    seed: u64,
+    selector: Option<&FaceSelector>,
+) -> Result<Vec<Vec3>, String> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if mesh.verts.is_empty() || mesh.faces.is_empty() {
+        return Err("scatter: empty mesh".into());
+    }
+    let face_indices: Vec<usize> = match selector {
+        Some(sel) => sel.select(mesh),
+        None => (0..mesh.faces.len()).collect(),
+    };
+    if face_indices.is_empty() {
+        return Err("scatter: face selector matched 0 faces".into());
+    }
+
+    let mut tris: Vec<(Vec3, Vec3, Vec3, f64)> = Vec::new();
+    let mut total_area = 0.0f64;
+    for fi in face_indices {
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            let pa = mesh.verts[a];
+            let pb = mesh.verts[b];
+            let pc = mesh.verts[c];
+            let area = 0.5 * (pb - pa).cross(pc - pa).len();
+            if area.is_finite() && area > 1e-18 {
+                total_area += area;
+                tris.push((pa, pb, pc, total_area));
+            }
+        }
+    }
+    if tris.is_empty() || total_area <= 0.0 {
+        return Err("scatter: selected faces have zero surface area".into());
+    }
+
+    let splitmix = |mut z: u64| -> u64 {
+        z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let to_unit = |bits: u64| -> f64 { ((bits >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) };
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        let u0 = to_unit(splitmix(base ^ 1)) * total_area;
+        let r1 = to_unit(splitmix(base ^ 2)).sqrt();
+        let r2 = to_unit(splitmix(base ^ 3));
+        let idx = tris
+            .partition_point(|&(_, _, _, cdf)| cdf < u0)
+            .min(tris.len() - 1);
+        let (pa, pb, pc, _) = tris[idx];
+        let w0 = 1.0 - r1;
+        let w1 = r1 * (1.0 - r2);
+        let w2 = r1 * r2;
+        out.push(pa * w0 + pb * w1 + pc * w2);
+    }
+    Ok(out)
 }

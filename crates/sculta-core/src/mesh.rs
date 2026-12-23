@@ -5,7 +5,7 @@ use crate::analytic::{AnalyticSurface, SurfaceRef};
 use crate::math::{Aabb, Vec3};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub type LineageId = u64;
@@ -811,6 +811,9 @@ pub struct PolyMesh {
     /// This local lint hint is cleared when separate meshes are combined.
     #[serde(skip)]
     pub placement_count: usize,
+    /// Optional author-declared lint intents (`"seated"`, `"reveal"`, `"display"`, `"sheet"`) (#458, #396).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub intents: BTreeSet<String>,
     next_lineage: LineageId,
     /// Geometry fingerprint (see [`PolyMesh::geometry_fingerprint`]) of the state in which this
     /// mesh was last proven free of self-intersections. Any later edit of `verts` or of a face's
@@ -880,6 +883,7 @@ impl PolyMesh {
             render_meta: None,
             surfaces: Vec::new(),
             placement_count: 1,
+            intents: BTreeSet::new(),
             next_lineage: 1,
             si_cert: None,
             manifold_cert: None,
@@ -2710,6 +2714,21 @@ impl PolyMesh {
     pub(crate) fn clear_certs(&mut self) {
         self.si_cert = None;
         self.manifold_cert = None;
+    }
+
+    /// Record an author-declared lint intent (`"seated"`, `"reveal"`, `"display"`, or `"sheet"`)
+    /// so `Scene::lint` reports matching findings as `Info` while keeping `clean == true` (#458, #396).
+    pub fn add_intent(&mut self, intent: &str) -> Result<(), String> {
+        let norm = intent.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "seated" | "reveal" | "display" | "sheet" => {
+                self.intents.insert(norm);
+                Ok(())
+            }
+            _ => Err(format!(
+                "intent: unknown intent '{intent}' (accepted: seated, reveal, display, sheet)"
+            )),
+        }
     }
 
     /// Simultaneous one-step uniform Laplacian position update for `selected` vertices (#854).

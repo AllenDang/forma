@@ -562,8 +562,8 @@ fn main() {
     let mut as_json = false;
     let mut export_scene = false;
     let mut out_paths: Vec<PathBuf> = Vec::new();
-    let mut render_path: Option<PathBuf> = None;
-    let mut draw_path: Option<PathBuf> = None;
+    let mut render_paths: Vec<PathBuf> = Vec::new();
+    let mut draw_paths: Vec<PathBuf> = Vec::new();
     let mut blueprint_opts = sculta_core::BlueprintOptions::default();
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
@@ -626,9 +626,9 @@ fn main() {
                     process::exit(2);
                 }
                 if is_render_cmd {
-                    render_path = Some(PathBuf::from(&args[i + 1]));
+                    render_paths.push(PathBuf::from(&args[i + 1]));
                 } else if is_draw_cmd {
-                    draw_path = Some(PathBuf::from(&args[i + 1]));
+                    draw_paths.push(PathBuf::from(&args[i + 1]));
                 } else {
                     for part in args[i + 1].split(',') {
                         let p = part.trim();
@@ -646,7 +646,7 @@ fn main() {
                     eprintln!("ERR: --render requires PNG path");
                     process::exit(2);
                 }
-                render_path = Some(PathBuf::from(&args[i + 1]));
+                render_paths.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--draw" => {
@@ -654,7 +654,7 @@ fn main() {
                     eprintln!("ERR: --draw requires SVG path");
                     process::exit(2);
                 }
-                draw_path = Some(PathBuf::from(&args[i + 1]));
+                draw_paths.push(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--callouts" => {
@@ -697,6 +697,12 @@ fn main() {
                 if render_size == 0 {
                     eprintln!("ERR: invalid --size '0': expected positive integer");
                     process::exit(2);
+                }
+                if !(128..=2048).contains(&render_size) {
+                    eprintln!(
+                        "WARN: --size {render_size} clamped to {} (supported range 128..=2048)",
+                        render_size.clamp(128, 2048)
+                    );
                 }
                 i += 2;
             }
@@ -830,7 +836,7 @@ fn main() {
         }
     }
 
-    if is_render_cmd && render_path.is_none() {
+    if is_render_cmd && render_paths.is_empty() {
         eprintln!("ERR: `sculta render` requires `--out preview.png`");
         process::exit(2);
     }
@@ -838,14 +844,14 @@ fn main() {
         eprintln!("ERR: --camera supplies both view and image dimensions");
         process::exit(2)
     }
-    if is_draw_cmd && draw_path.is_none() {
+    if is_draw_cmd && draw_paths.is_empty() {
         eprintln!("ERR: `sculta draw` requires `--out blueprint.svg`");
         process::exit(2);
     }
-    if let Some(ref png) = render_path {
+    for png in &render_paths {
         require_extension(if is_render_cmd { "--out" } else { "--render" }, png, "png");
     }
-    if let Some(ref svg) = draw_path {
+    for svg in &draw_paths {
         require_extension(if is_draw_cmd { "--out" } else { "--draw" }, svg, "svg");
     }
 
@@ -892,7 +898,8 @@ fn main() {
 
     match eval_script_typed(&mut scene, dialect, &src) {
         Ok(mut obs) => {
-            let wrote_any = !out_paths.is_empty() || render_path.is_some() || draw_path.is_some();
+            let wrote_any =
+                !out_paths.is_empty() || !render_paths.is_empty() || !draw_paths.is_empty();
             if !export_scene && wrote_any {
                 if let Some((last, omitted, total_omitted)) = scene.implicit_single_export_omitted() {
                     let total_objs = 1 + total_omitted;
@@ -956,7 +963,7 @@ fn main() {
                     }
                 }
             }
-            for out in out_paths.iter().chain(render_path.iter()) {
+            for out in out_paths.iter().chain(render_paths.iter()) {
                 if out
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("png"))
@@ -995,7 +1002,7 @@ fn main() {
                     fail_output(format!("export failed: {e}"));
                 }
             }
-            if let Some(ref svg) = draw_path {
+            for svg in &draw_paths {
                 let res = if export_scene {
                     scene.export_blueprint_svg_scene_with_options(svg, &blueprint_opts)
                 } else {

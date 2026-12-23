@@ -5243,6 +5243,49 @@ impl CornerSample {
     }
 }
 
+/// Union all connected face components of a multi-shell mesh into one solid (#760).
+///
+/// Returns `mesh.clone()` directly when the mesh already has 0 or 1 connected component.
+pub fn union_components(mesh: &PolyMesh, op_id: u32) -> Result<PolyMesh, String> {
+    let groups = connected_face_groups(mesh);
+    if groups.len() <= 1 {
+        return Ok(mesh.clone());
+    }
+    let mut parts: Vec<PolyMesh> = Vec::with_capacity(groups.len());
+    for g in groups {
+        let mut sub = PolyMesh::new();
+        sub.materials = mesh.materials.clone();
+        sub.smooth_angle_deg = mesh.smooth_angle_deg;
+        sub.weighted_normals = mesh.weighted_normals;
+        sub.surfaces = mesh.surfaces.clone();
+        let mut vmap: Vec<Option<usize>> = vec![None; mesh.verts.len()];
+        for fi in g {
+            let f = &mesh.faces[fi];
+            let mut nf = f.clone();
+            for v_slot in &mut nf.verts {
+                let old_v = *v_slot;
+                let new_v = match vmap[old_v] {
+                    Some(nv) => nv,
+                    None => {
+                        let nv = sub.add_vert(mesh.verts[old_v]);
+                        vmap[old_v] = Some(nv);
+                        nv
+                    }
+                };
+                *v_slot = new_v;
+            }
+            sub.faces.push(nf);
+        }
+        sub.ensure_outward_winding();
+        parts.push(sub);
+    }
+    let mut acc = parts.remove(0);
+    for (i, part) in parts.into_iter().enumerate() {
+        acc = boolean_op(&acc, &part, BoolOp::Union, None, op_id.wrapping_add(i as u32))?;
+    }
+    Ok(acc)
+}
+
 /// Boolean operation returning each output face's originating operand face and retaining
 /// interpolated per-corner UVs for mapped source faces.
 ///

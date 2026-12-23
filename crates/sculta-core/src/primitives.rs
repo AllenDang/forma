@@ -2464,17 +2464,76 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
             '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
             '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
             ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+            '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+            '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
+            ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
+            ';' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b01000],
+            '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+            '\\' => [0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001],
+            '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+            '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
+            '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+            '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+            ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+            '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+            ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+            '#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
+            '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+            '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
+            '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10110, 0b10000, 0b01110],
+            '\'' => [0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000],
+            '"' => [0b01010, 0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000],
+            '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+            '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+            '$' => [0b00100, 0b01111, 0b10100, 0b01110, 0b00101, 0b11110, 0b00100],
             _ => [0; 7],
         }
     };
 
-    let chars: Vec<char> = text.chars().collect();
-    // A character outside the built-in 5x7 font would render as a blank cell: refuse it by name
-    // instead of silently dropping part of the text.
+    // Fold Latin-1 accented letters and digraphs into built-in ASCII glyphs (#761).
+    let mut chars: Vec<char> = Vec::with_capacity(text.len());
     let mut unsupported: Vec<char> = Vec::new();
-    for &ch in &chars {
-        if ch != ' ' && glyph(ch) == [0; 7] && !unsupported.contains(&ch) {
-            unsupported.push(ch);
+    for ch in text.chars() {
+        match ch {
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => {
+                chars.push('A')
+            }
+            'Ç' | 'ç' => chars.push('C'),
+            'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => chars.push('E'),
+            'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' => chars.push('I'),
+            'Ñ' | 'ñ' => chars.push('N'),
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => {
+                chars.push('O')
+            }
+            'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' => chars.push('U'),
+            'Ý' | 'ý' | 'ÿ' => chars.push('Y'),
+            'ß' => {
+                chars.push('S');
+                chars.push('S');
+            }
+            'Æ' | 'æ' => {
+                chars.push('A');
+                chars.push('E');
+            }
+            'Œ' | 'œ' => {
+                chars.push('O');
+                chars.push('E');
+            }
+            'Þ' | 'þ' => {
+                chars.push('T');
+                chars.push('H');
+            }
+            'Ð' | 'ð' => chars.push('D'),
+            '–' | '—' => chars.push('-'),
+            '’' | '‘' => chars.push('\''),
+            '“' | '”' => chars.push('"'),
+            ' ' => chars.push(' '),
+            other if glyph(other) != [0; 7] => chars.push(other),
+            other => {
+                if !unsupported.contains(&other) {
+                    unsupported.push(other);
+                }
+            }
         }
     }
     if !unsupported.is_empty() {
@@ -2489,7 +2548,7 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
             })
             .collect();
         return Err(format!(
-            "text3d: unsupported character(s) {} (the built-in font has A-Z, 0-9, space and - . _ : only)",
+            "text3d: unsupported character(s) {} (built-in 5x7 font supports ASCII A-Z, 0-9, punctuation, and Latin-1 accents; transliterate to ASCII)",
             list.join(" ")
         ));
     }

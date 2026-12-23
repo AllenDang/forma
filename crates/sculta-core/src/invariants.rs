@@ -878,15 +878,21 @@ pub fn lint_part_invariants(
     opts: LintOptions,
     out: &mut Vec<LintFinding>,
 ) {
-    lint_part(name, inv, 1, || 0, total_parts, opts, out);
+    let no_intents = std::collections::BTreeSet::new();
+    lint_part(name, inv, 1, &no_intents, || 0, total_parts, opts, out);
 }
 
 /// [`lint_part_invariants`], where `sealed_cavities` of `inv.components` are the inner boundary
 /// of a void sealed inside the part's own material and so are not floating shells.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-part linter receives name, invariants, placement count, intents, cavity callback, total parts, options, and output findings"
+)]
 pub(crate) fn lint_part(
     name: &str,
     inv: &MeshInvariants,
     placement_count: usize,
+    intents: &std::collections::BTreeSet<String>,
     sealed_cavities: impl FnOnce() -> usize,
     total_parts: usize,
     opts: LintOptions,
@@ -948,15 +954,34 @@ pub(crate) fn lint_part(
     if diag > 1e-12 && inv.surface_area > 1e-18 {
         let wall_proxy = (2.0 * inv.volume / inv.surface_area) / diag;
         if wall_proxy < opts.wall_proxy_min {
-            out.push(LintFinding {
-                severity: LintSeverity::Warn,
-                code: "THIN_WALL".into(),
-                part: name.into(),
-                message: format!(
-                    "paper-thin geometry (wall_proxy={wall_proxy:.4} < {:.4})",
-                    opts.wall_proxy_min
-                ),
-            });
+            let thin_intent = if intents.contains("display") {
+                Some("display")
+            } else if intents.contains("sheet") {
+                Some("sheet")
+            } else {
+                None
+            };
+            if let Some(tag) = thin_intent {
+                out.push(LintFinding {
+                    severity: LintSeverity::Info,
+                    code: "THIN_WALL".into(),
+                    part: name.into(),
+                    message: format!(
+                        "paper-thin geometry (wall_proxy={wall_proxy:.4} < {:.4}; intended: {tag})",
+                        opts.wall_proxy_min
+                    ),
+                });
+            } else {
+                out.push(LintFinding {
+                    severity: LintSeverity::Warn,
+                    code: "THIN_WALL".into(),
+                    part: name.into(),
+                    message: format!(
+                        "paper-thin geometry (wall_proxy={wall_proxy:.4} < {:.4})",
+                        opts.wall_proxy_min
+                    ),
+                });
+            }
         }
     }
     if dims[0] > 1e-12 {
@@ -968,12 +993,23 @@ pub(crate) fn lint_part(
             opts.aspect_max
         };
         if aspect > limit {
-            out.push(LintFinding {
-                severity: LintSeverity::Warn,
-                code: "EXTREME_ASPECT".into(),
-                part: name.into(),
-                message: format!("extreme aspect ratio ({aspect:.1}:1 > {limit:.1}:1)"),
-            });
+            if intents.contains("display") {
+                out.push(LintFinding {
+                    severity: LintSeverity::Info,
+                    code: "EXTREME_ASPECT".into(),
+                    part: name.into(),
+                    message: format!(
+                        "extreme aspect ratio ({aspect:.1}:1 > {limit:.1}:1; intended: display)"
+                    ),
+                });
+            } else {
+                out.push(LintFinding {
+                    severity: LintSeverity::Warn,
+                    code: "EXTREME_ASPECT".into(),
+                    part: name.into(),
+                    message: format!("extreme aspect ratio ({aspect:.1}:1 > {limit:.1}:1)"),
+                });
+            }
         }
     }
     if opts.include_raw_box && total_parts == 1 && inv.faces == 6 && inv.verts == 8 {
