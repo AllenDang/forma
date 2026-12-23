@@ -910,9 +910,17 @@ impl Scene {
     }
 
     // A suppressed sliver leaves no shifted geometry. Keep the normal empty-result checks.
-    fn check_boolean_nudges(&self, part: &str, events: &[ToolNudge]) -> Result<(), SceneError> {
+    fn check_boolean_nudges(
+        &self,
+        part: &str,
+        operand_pair: Option<&str>,
+        events: &[ToolNudge],
+    ) -> Result<(), SceneError> {
         if self.strict_manifold && events.iter().any(|e| e.kind.perturbs_result()) {
-            if let Some(reason) = tool_nudge_warning(events) {
+            if let Some(mut reason) = tool_nudge_warning(events) {
+                if let Some(pair) = operand_pair {
+                    reason.push_str(&format!(" [operands: {pair}]"));
+                }
                 return Err(SceneError::InvariantViolation {
                     part: part.into(),
                     reason,
@@ -930,18 +938,38 @@ impl Scene {
         part: &str,
         events: &[ToolNudge],
     ) -> Result<(), SceneError> {
-        self.check_boolean_nudges(part, events)?;
-        self.publish_boolean_nudges(context, events);
+        self.accept_boolean_nudges_with_operands(context, part, None, events)
+    }
+
+    /// Like [`Self::accept_boolean_nudges`], also annotating the failing operand pair.
+    #[doc(hidden)]
+    pub fn accept_boolean_nudges_with_operands(
+        &mut self,
+        context: &str,
+        part: &str,
+        operand_pair: Option<&str>,
+        events: &[ToolNudge],
+    ) -> Result<(), SceneError> {
+        self.check_boolean_nudges(part, operand_pair, events)?;
+        self.publish_boolean_nudges(context, operand_pair, events);
         Ok(())
     }
 
-    fn publish_boolean_nudges(&mut self, context: &str, events: &[ToolNudge]) {
+    fn publish_boolean_nudges(
+        &mut self,
+        context: &str,
+        operand_pair: Option<&str>,
+        events: &[ToolNudge],
+    ) {
         if events.is_empty() {
             return;
         }
         if events.iter().any(|e| e.kind.perturbs_result()) {
             self.boolean_approximate = true;
-            if let Some(message) = tool_nudge_warning(events) {
+            if let Some(mut message) = tool_nudge_warning(events) {
+                if let Some(pair) = operand_pair {
+                    message.push_str(&format!(" [operands: {pair}]"));
+                }
                 self.push_warning(format!("{context}: {message}"));
             }
         } else {
@@ -959,10 +987,21 @@ impl Scene {
         certs: Option<(bool, bool)>,
         events: &[ToolNudge],
     ) -> Result<MeshInvariants, SceneError> {
+        self.set_reported_part_with_operands(target, None, mesh, certs, events)
+    }
+
+    fn set_reported_part_with_operands(
+        &mut self,
+        target: &str,
+        operand_pair: Option<&str>,
+        mesh: PolyMesh,
+        certs: Option<(bool, bool)>,
+        events: &[ToolNudge],
+    ) -> Result<MeshInvariants, SceneError> {
         // Direct Scene calls may have no surrounding transaction.
-        self.check_boolean_nudges(target, events)?;
+        self.check_boolean_nudges(target, operand_pair, events)?;
         let inv = self.set_part_certified(target, mesh, certs)?;
-        self.publish_boolean_nudges(target, events);
+        self.publish_boolean_nudges(target, operand_pair, events);
         Ok(inv)
     }
 
@@ -2948,7 +2987,19 @@ impl Scene {
             boolean_op_certified(&a, a_certs, &b, op_kind, Some(other), op)
         })
         .map_err(SceneError::OpFailed)?;
-        let inv = self.set_reported_part(target, res, Some(certs), &events)?;
+        let op_word = match op_kind {
+            BoolOp::Union => "add",
+            BoolOp::Difference => "cut",
+            BoolOp::Intersect => "intersect",
+        };
+        let pair = (!events.is_empty()).then(|| format!("{target} {op_word} {other}"));
+        let inv = self.set_reported_part_with_operands(
+            target,
+            pair.as_deref(),
+            res,
+            Some(certs),
+            &events,
+        )?;
         if !keep_other && target != other {
             self.parts.remove(other);
             self.part_order.retain(|name| name != other);

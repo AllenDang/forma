@@ -1433,6 +1433,62 @@ fn is_boolean_op(name: &str) -> bool {
     matches!(name, "add" | "union" | "cut" | "sub" | "diff" | "intersect")
 }
 
+/// Compact human-readable summary of the first operand in a boolean call token slice
+/// (only called on the cold diagnostic path when a boolean perturbation occurs).
+fn format_first_operand_label(toks: &[(Tok, usize)], start: usize, end: usize) -> Option<String> {
+    let slice = toks.get(start..end.min(toks.len()))?;
+    let mut i = 0usize;
+    if matches!(slice.get(i).map(|t| &t.0), Some(Tok::LParen)) {
+        i += 1;
+    }
+    let mut out = String::new();
+    let mut depth = 0usize;
+    while i < slice.len() {
+        let tok = &slice[i].0;
+        match tok {
+            Tok::Comma if depth == 0 => break,
+            Tok::RParen if depth == 0 => break,
+            Tok::LParen => {
+                if depth == 0 {
+                    out.push_str("(...)");
+                }
+                depth += 1;
+            }
+            Tok::RParen => {
+                depth = depth.saturating_sub(1);
+            }
+            Tok::LBracket => {
+                if depth == 0 {
+                    out.push_str("[...]");
+                }
+                depth += 1;
+            }
+            Tok::RBracket => {
+                depth = depth.saturating_sub(1);
+            }
+            _ if depth > 0 => {}
+            Tok::Ident(s) => out.push_str(s),
+            Tok::Pipe => out.push_str(" | "),
+            Tok::Eq => out.push('='),
+            Tok::Num(n) => out.push_str(&format!("{n}")),
+            Tok::Str(s) => out.push_str(&format!("\"{s}\"")),
+            Tok::Plus => out.push('+'),
+            Tok::Minus => out.push('-'),
+            Tok::Star => out.push('*'),
+            Tok::Slash => out.push('/'),
+            _ => {}
+        }
+        if out.len() >= 48 {
+            out.truncate(45);
+            out.push_str("...");
+            break;
+        }
+        i += 1;
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 #[inline]
 fn is_smooth_boolean_op(name: &str) -> bool {
     matches!(
@@ -2106,7 +2162,9 @@ impl<'a> Parser<'a> {
                 if is_bool {
                     self.bool_read_depth += 1;
                 }
+                let arg_tok_start = self.pos;
                 let args_res = self.parse_call_args();
+                let arg_tok_end = self.pos;
                 if is_bool {
                     self.bool_read_depth = self.bool_read_depth.saturating_sub(1);
                     used_bool_op = true;
@@ -2166,6 +2224,8 @@ impl<'a> Parser<'a> {
                     pos_args,
                     kw_args,
                     line,
+                    head_ident.as_deref(),
+                    Some((arg_tok_start, arg_tok_end)),
                 )?;
                 pipe_certs = next_certs;
                 pipe_checks = next_checks;
@@ -4871,8 +4931,17 @@ impl<'a> Parser<'a> {
         kw: HashMap<String, Val>,
         line: usize,
     ) -> Result<PolyMesh, String> {
-        let (mut out, certs, _) =
-            self.apply_pipe_op_certified(mesh, None, (None, None), op_name, pos, kw, line)?;
+        let (mut out, certs, _) = self.apply_pipe_op_certified(
+            mesh,
+            None,
+            (None, None),
+            op_name,
+            pos,
+            kw,
+            line,
+            None,
+            None,
+        )?;
         if let Some((si, mf)) = certs {
             out.add_certificates(si, mf);
         }
@@ -4881,7 +4950,7 @@ impl<'a> Parser<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "carries input mesh, certificates, cached verdicts, op name, args and line"
+        reason = "carries input mesh, certificates, cached verdicts, op name, args, line and diagnostic operand span"
     )]
     fn apply_pipe_op_certified(
         &mut self,
@@ -4892,6 +4961,8 @@ impl<'a> Parser<'a> {
         pos: Vec<Val>,
         kw: HashMap<String, Val>,
         line: usize,
+        lhs_ident: Option<&str>,
+        arg_tok_span: Option<(usize, usize)>,
     ) -> Result<CertifiedMesh, String> {
         let key = self.op_key(&mesh, known_certs, known_checks, op_name, &pos, &kw);
         if let Some(hit) = key.as_ref().and_then(|k| self.scene.cached_op(k)) {
@@ -4986,7 +5057,17 @@ impl<'a> Parser<'a> {
         if !events.is_empty() {
             let context = format!("line {line}: | {op_name}()");
             let target = self.current_target.as_deref().unwrap_or("result");
-            if let Err(err) = self.scene.accept_boolean_nudges(&context, target, &events) {
+            let lhs = lhs_ident.unwrap_or(target);
+            let rhs = arg_tok_span
+                .and_then(|(s, e)| format_first_operand_label(&self.toks, s, e))
+                .unwrap_or_else(|| "tool".to_string());
+            let pair = format!("{lhs} {op_name} {rhs}");
+            if let Err(err) = self.scene.accept_boolean_nudges_with_operands(
+                &context,
+                target,
+                Some(&pair),
+                &events,
+            ) {
                 return Err(self.map_scene_err(&context, err));
             }
         } else if let Some(key) = key {

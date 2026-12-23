@@ -7238,13 +7238,17 @@ pub fn tool_nudge_warning(events: &[ToolNudge]) -> Option<String> {
         };
         if let Some((ax, coord)) = ev.coplanar_plane {
             message.push_str(&format!(
-                " [coplanar at {ax}={coord:.3}; fix: {action} {ax}={coord:.3} by +{delta:.3}]"
+                " [coplanar at {ax}={coord:.3}; fix: {action} {ax}={coord:.3} by +{delta:.3}, offset the cutter by a small epsilon, or split it]"
             ));
         } else if ev.failure_centroid.is_some() {
             message.push_str(&format!(
-                " [fix: {action} grazing seam by +{delta:.3} or offset seam slightly]"
+                " [fix: {action} grazing seam by +{delta:.3}, offset the cutter by a small epsilon, or split it]"
             ));
         }
+    } else if events.iter().any(|e| e.kind.perturbs_result()) {
+        message.push_str(
+            " [fix: offset the cutter by a small epsilon, extend the cutter past the body, or split it]",
+        );
     }
     Some(message)
 }

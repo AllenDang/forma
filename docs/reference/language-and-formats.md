@@ -41,7 +41,7 @@ A zero result is always `0`, never `-0`, and a result that is not finite is an e
 Pass one input to `len` or `sum`, either by position or with the keyword `xs=` or `list=`.
 For example, `p = box(len([1,2,3]), sum([1,2,3]), len("abcd"))` builds a 3 × 6 × 4 box.
 
-`sin`, `cos`, `atan2` and `pow` come from the platform maths library and can differ in the last bit between native and WASM.
+`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, and `pow` come from the platform maths library and can differ in the last bit (1 ULP) between native and WASM builds.
 `floor`, `ceil`, `round` and `%` of such a value can therefore differ between the two when it sits exactly on a boundary, as in any language that uses the platform library.
 `rand` takes whole numbers so that passing such a value straight in fails with an error on at least one of the two instead of moving a part; a whole number computed from it, for example with `round` or a subtraction, can still differ.
 `rand` is SplitMix64 over the IEEE-754 bits of both arguments, with `-0` taken as `0`: `(mix(bits(i) ^ mix(bits(seed))) >> 11) / 2^53`.
@@ -72,6 +72,12 @@ apples = sphere(0.04, at=[(0.3 * rand(i, 1), 0.2 * rand(i, 2), 0.04) for i in ra
 | `thread` | `thread(r0, r1, pitch, turns)` | Helical screw thread solid (`r0`/`r_minor`, `r1`/`r_major`). |
 | `sweep` | `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` | Parallel-transport 3D rail sweep with optional taper and twist. |
 | `text3d` | `text3d("TEXT", height=0.5, depth=0.1)` | Watertight 3D extruded vector text (`size=` alias; uppercase-only built-in font). |
+
+> **Hollow `revolve()` bowl profile:** an open profile automatically caps to the `r = 0` axis, which fills the center. To build a hollow stadium bowl or open ring, trace both the outer and inner wall and repeat the starting `(r, z)` point to close the 2D loop:
+> ```text
+> bowl = revolve([(18, 0), (26, 0), (30, 8), (28, 8), (24, 1.5), (18, 1.5), (18, 0)], segs=48)
+> assert section_loops(bowl, 4.0) == 2   # open interior cavity (genus 1)
+> ```
 
 ## Core `Sculta-Pipe` operators and queries
 
