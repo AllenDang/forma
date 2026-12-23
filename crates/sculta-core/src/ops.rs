@@ -5417,3 +5417,306 @@ fn split_crossing_segments_2d(segs: &[Seg2D], tol: f64) -> Vec<Seg2D> {
     }
     out
 }
+
+/// Options for [`grid_on_faces`].
+#[derive(Debug, Clone, Copy)]
+pub struct FaceGridOptions {
+    /// Spacing along the face's horizontal/U axis (`None` omits U-bars).
+    pub du: Option<f64>,
+    /// Spacing along the face's up-slope/V axis (`None` omits V-bars).
+    pub dv: Option<f64>,
+    /// In-plane width of each grid bar.
+    pub width: f64,
+    /// Extrusion depth of the grid bars along the face normal.
+    pub depth: f64,
+    /// World-space reference origin projected onto each face plane so neighboring faces align.
+    pub origin: Vec3,
+    /// Placement along the face normal in `[-1.0, 1.0]`: `+1.0` protrudes outward `[0, depth]`
+    /// (zero overlap with the host solid), `0.0` centers `[-depth/2, +depth/2]`, `-1.0` recesses
+    /// inward `[-depth, 0]`.
+    pub offset: f64,
+}
+
+impl Default for FaceGridOptions {
+    fn default() -> Self {
+        Self {
+            du: Some(1.0),
+            dv: Some(1.0),
+            width: 0.05,
+            depth: 0.1,
+            origin: Vec3::ZERO,
+            offset: 1.0,
+        }
+    }
+}
+
+/// Build a watertight grid of bars (mullions, louvres, or panel-joint cutters) in the plane of
+/// each selected planar face region, clipped to its exact outline (including holes) and aligned
+/// to `opts.origin`.
+///
+/// Adjacent coplanar selected faces are merged into planar regions before clipping so triangulated
+/// or holed facades produce continuous bars without interior seams.
+pub fn grid_on_faces(
+    mesh: &PolyMesh,
+    selector: &FaceSelector,
+    opts: FaceGridOptions,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Err("grid_on: target mesh is empty".into());
+    }
+    if !opts.depth.is_finite() || opts.depth <= 1e-6 {
+        return Err(format!(
+            "grid_on: bar depth 'd' must be finite and > 0 (got {})",
+            opts.depth
+        ));
+    }
+    if !opts.width.is_finite() || opts.width <= 1e-6 {
+        return Err(format!(
+            "grid_on: bar width 'w' must be finite and > 0 (got {})",
+            opts.width
+        ));
+    }
+    if !opts.origin.is_finite() {
+        return Err("grid_on: origin must have finite coordinates".into());
+    }
+    if !opts.offset.is_finite() {
+        return Err(format!(
+            "grid_on: offset must be finite (got {})",
+            opts.offset
+        ));
+    }
+    if opts.du.is_none() && opts.dv.is_none() {
+        return Err("grid_on: specify at least one spacing ('du' and/or 'dv')".into());
+    }
+
+    let selected = selector.select(mesh);
+    if selected.is_empty() {
+        return Err("grid_on: face selector matched 0 faces".into());
+    }
+
+    let bb = mesh.aabb();
+    let diag = bb.size().len().max(1.0);
+    let plane_tol = (1e-4 * diag).max(1e-7);
+
+    // Group selected faces into coplanar edge-connected clusters.
+    let mut sel_flag = vec![false; mesh.faces.len()];
+    for &fi in &selected {
+        sel_flag[fi] = true;
+    }
+    let mut edge_to_faces: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for &fi in &selected {
+        let fv = &mesh.faces[fi].verts;
+        let k = fv.len();
+        for i in 0..k {
+            let ek = edge_key(fv[i], fv[(i + 1) % k]);
+            edge_to_faces.entry(ek).or_default().push(fi);
+        }
+    }
+
+    let mut visited = vec![false; mesh.faces.len()];
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
+    for &seed in &selected {
+        if visited[seed] {
+            continue;
+        }
+        let n_seed = mesh.face_normal(seed);
+        if n_seed.len_sq() < 0.5 || mesh.faces[seed].verts.len() < 3 {
+            visited[seed] = true;
+            continue;
+        }
+        let p_seed = mesh.verts[mesh.faces[seed].verts[0]];
+        visited[seed] = true;
+        let mut queue = vec![seed];
+        let mut head = 0;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let fv = &mesh.faces[cur].verts;
+            let k = fv.len();
+            for i in 0..k {
+                let ek = edge_key(fv[i], fv[(i + 1) % k]);
+                if let Some(inc) = edge_to_faces.get(&ek) {
+                    for &nb in inc {
+                        if visited[nb] || !sel_flag[nb] {
+                            continue;
+                        }
+                        let n_nb = mesh.face_normal(nb);
+                        if n_nb.len_sq() < 0.5 || n_nb.dot(n_seed) < 1.0 - 1e-4 {
+                            continue;
+                        }
+                        let coplanar = mesh.faces[nb]
+                            .verts
+                            .iter()
+                            .all(|&vi| (mesh.verts[vi] - p_seed).dot(n_seed).abs() <= plane_tol);
+                        if coplanar {
+                            visited[nb] = true;
+                            queue.push(nb);
+                        }
+                    }
+                }
+            }
+        }
+        clusters.push(queue);
+    }
+
+    if clusters.is_empty() {
+        return Err("grid_on: selected faces have no valid planar geometry".into());
+    }
+
+    let off = opts.offset.clamp(-1.0, 1.0);
+    let z0 = ((off - 1.0) * 0.5) * opts.depth;
+    let z1 = ((off + 1.0) * 0.5) * opts.depth;
+
+    let mut combined: Option<PolyMesh> = None;
+    for (ci, cluster) in clusters.iter().enumerate() {
+        let mut n_sum = Vec3::ZERO;
+        let mut p_ref = Vec3::ZERO;
+        let mut p_cnt = 0usize;
+        for &fi in cluster {
+            let area = mesh.face_area(fi);
+            let fnrm = mesh.face_normal(fi);
+            if fnrm.len_sq() > 0.5 && area > 0.0 {
+                n_sum += fnrm * area;
+            }
+            for &vi in &mesh.faces[fi].verts {
+                p_ref += mesh.verts[vi];
+                p_cnt += 1;
+            }
+        }
+        let n = n_sum.normalized();
+        if n.len_sq() < 0.5 || p_cnt == 0 {
+            continue;
+        }
+        let p0 = p_ref / (p_cnt as f64);
+
+        let (u_axis, v_axis) = if n.z.abs() < 0.99 {
+            let v = (Vec3::Z - n * n.dot(Vec3::Z)).normalized();
+            let u = v.cross(n).normalized();
+            (u, v)
+        } else {
+            let u = (Vec3::X - n * n.dot(Vec3::X)).normalized();
+            let v = n.cross(u).normalized();
+            (u, v)
+        };
+        let origin_plane = opts.origin - n * (opts.origin - p0).dot(n);
+        let project = |p: Vec3| -> (f64, f64) {
+            let rel = p - origin_plane;
+            (rel.dot(u_axis), rel.dot(v_axis))
+        };
+
+        let mut dir_counts: HashMap<(usize, usize), usize> = HashMap::new();
+        for &fi in cluster {
+            let fv = &mesh.faces[fi].verts;
+            let k = fv.len();
+            for i in 0..k {
+                let u = fv[i];
+                let v = fv[(i + 1) % k];
+                if let Some(rev) = dir_counts.get_mut(&(v, u)) {
+                    if *rev > 1 {
+                        *rev -= 1;
+                    } else {
+                        dir_counts.remove(&(v, u));
+                    }
+                } else {
+                    *dir_counts.entry((u, v)).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut boundary_edges: Vec<(usize, usize)> = Vec::new();
+        for ((u, v), count) in dir_counts {
+            for _ in 0..count {
+                boundary_edges.push((u, v));
+            }
+        }
+        boundary_edges.sort_unstable();
+        if boundary_edges.is_empty() {
+            continue;
+        }
+
+        let mut outgoing: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (ei, &(u, _)) in boundary_edges.iter().enumerate() {
+            outgoing.entry(u).or_default().push(ei);
+        }
+        let mut used_e = vec![false; boundary_edges.len()];
+        let mut face_loops_2d: Vec<Vec<(f64, f64)>> = Vec::new();
+        for start_e in 0..boundary_edges.len() {
+            if used_e[start_e] {
+                continue;
+            }
+            let start_v = boundary_edges[start_e].0;
+            let mut cur_e = start_e;
+            let mut loop_pts: Vec<(f64, f64)> = Vec::new();
+            let mut closed = false;
+            for _ in 0..=boundary_edges.len() {
+                if used_e[cur_e] {
+                    break;
+                }
+                used_e[cur_e] = true;
+                let (u, v) = boundary_edges[cur_e];
+                let pu = project(mesh.verts[u]);
+                let pv = project(mesh.verts[v]);
+                loop_pts.push(pu);
+                if v == start_v {
+                    closed = true;
+                    break;
+                }
+                let Some(cands) = outgoing.get(&v) else {
+                    break;
+                };
+                let in_ang = (pu.1 - pv.1).atan2(pu.0 - pv.0);
+                let mut best_e = None;
+                let mut best_turn = f64::INFINITY;
+                for &ce in cands {
+                    if used_e[ce] {
+                        continue;
+                    }
+                    let pw = project(mesh.verts[boundary_edges[ce].1]);
+                    let out_ang = (pw.1 - pv.1).atan2(pw.0 - pv.0);
+                    let mut turn = out_ang - in_ang;
+                    while turn <= 0.0 {
+                        turn += std::f64::consts::TAU;
+                    }
+                    if turn < best_turn {
+                        best_turn = turn;
+                        best_e = Some(ce);
+                    }
+                }
+                let Some(next_e) = best_e else {
+                    break;
+                };
+                cur_e = next_e;
+            }
+            if closed && loop_pts.len() >= 3 {
+                face_loops_2d.push(loop_pts);
+            }
+        }
+        if face_loops_2d.is_empty() {
+            continue;
+        }
+
+        let clipped =
+            crate::sketch2d::clip_grid_on_region_2d(&face_loops_2d, opts.du, opts.dv, opts.width)?;
+        if clipped.is_empty() {
+            continue;
+        }
+
+        let mut bars =
+            crate::sketch2d::extrude_region_2d(&clipped, z0, z1, op_id.wrapping_add(ci as u32))?;
+        for v in &mut bars.verts {
+            *v = origin_plane + u_axis * v.x + v_axis * v.y + n * v.z;
+        }
+        for f in &mut bars.faces {
+            f.add_tag("grid");
+        }
+        match &mut combined {
+            None => combined = Some(bars),
+            Some(acc) => acc.append_mesh(&bars),
+        }
+    }
+
+    combined.ok_or_else(|| {
+        "grid_on: no grid bars intersected the selected face(s) (adjust 'du'/'dv' or 'origin')"
+            .into()
+    })
+}
