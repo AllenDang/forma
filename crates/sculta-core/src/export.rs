@@ -2714,6 +2714,8 @@ fn extract_shell_submesh(mesh: &PolyMesh, face_indices: &[usize]) -> PolyMesh {
     sub.surfaces = mesh.surfaces.clone();
     sub.smooth_angle_deg = mesh.smooth_angle_deg;
     sub.weighted_normals = mesh.weighted_normals;
+    let has_spans = !mesh.smooth_spans().is_empty();
+    let mut sub_spans: Vec<crate::mesh::SmoothSpan> = Vec::new();
     let mut vmap = std::collections::HashMap::new();
     for &fi in face_indices {
         let f = &mesh.faces[fi];
@@ -2727,6 +2729,37 @@ fn extract_shell_submesh(mesh: &PolyMesh, face_indices: &[usize]) -> PolyMesh {
             *vi = mapped;
         }
         sub.faces.push(nf);
+        if has_spans {
+            let (ang, wt) = mesh.face_smooth_policy(fi);
+            if let Some(last) = sub_spans.last_mut() {
+                if crate::mesh::SmoothSpan::same_policy(
+                    (last.smooth_angle_deg, last.weighted_normals),
+                    (ang, wt),
+                ) {
+                    last.face_end = sub.faces.len();
+                } else {
+                    sub_spans.push(crate::mesh::SmoothSpan {
+                        face_end: sub.faces.len(),
+                        smooth_angle_deg: ang,
+                        weighted_normals: wt,
+                    });
+                }
+            } else {
+                sub_spans.push(crate::mesh::SmoothSpan {
+                    face_end: sub.faces.len(),
+                    smooth_angle_deg: ang,
+                    weighted_normals: wt,
+                });
+            }
+        }
+    }
+    if sub_spans.len() == 1 {
+        sub.smooth_angle_deg = sub_spans[0].smooth_angle_deg;
+        sub.weighted_normals = sub_spans[0].weighted_normals;
+    } else if sub_spans.len() > 1 {
+        sub.smooth_angle_deg = sub_spans[0].smooth_angle_deg;
+        sub.weighted_normals = sub_spans[0].weighted_normals;
+        sub.set_smooth_spans(sub_spans);
     }
     sub
 }

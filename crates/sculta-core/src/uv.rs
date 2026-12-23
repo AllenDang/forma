@@ -3437,8 +3437,28 @@ pub fn box_uv_project_rect(
     scale: f64,
     atlas_rect: Option<[f64; 4]>,
 ) -> Result<(), String> {
+    box_uv_project_ex(mesh, scale, None, atlas_rect)
+}
+
+/// Box-project UVs with optional grain `axis` (`'x' | 'y' | 'z'`) and optional atlas sub-rectangle
+/// `rect=(u0, v0, u1, v1)` (#167).
+///
+/// When `axis` is provided together with `rect`, faces running along the grain axis map cross-grain
+/// U into `[u0, u1]` while keeping V in world units (`coord * scale`) so tiling strips inside a
+/// texture atlas (e.g. wood boards) never stretch along their length.
+pub fn box_uv_project_ex(
+    mesh: &mut PolyMesh,
+    scale: f64,
+    axis: Option<char>,
+    atlas_rect: Option<[f64; 4]>,
+) -> Result<(), String> {
     if !scale.is_finite() || scale <= 0.0 {
         return Err(format!("box_uv: scale must be finite and > 0 (got {scale})"));
+    }
+    if let Some(ax) = axis {
+        if !matches!(ax.to_ascii_lowercase(), 'x' | 'y' | 'z') {
+            return Err(format!("box_uv: axis must be x, y, or z (got '{ax}')"));
+        }
     }
     if let Some([u0, v0, u1, v1]) = atlas_rect {
         if ![u0, v0, u1, v1].iter().all(|v| v.is_finite()) || u1 <= u0 || v1 <= v0 {
@@ -3448,6 +3468,7 @@ pub fn box_uv_project_rect(
     if mesh.faces.is_empty() {
         return Err("box_uv: empty mesh".into());
     }
+    let grain = axis.map(|c| c.to_ascii_lowercase());
     let verts = &mesh.verts;
     for f in &mut mesh.faces {
         let n = f.verts.len();
@@ -3467,26 +3488,48 @@ pub fn box_uv_project_rect(
         let ay = norm.y.abs();
         let az = norm.z.abs();
         let mut raw_uvs: Vec<(f64, f64)> = Vec::with_capacity(n);
-        for &vi in &f.verts {
-            let p = verts[vi];
-            let (u, v) = if az >= ax && az >= ay {
-                if norm.z >= 0.0 {
-                    (p.x * scale, p.y * scale)
-                } else {
-                    (-p.x * scale, p.y * scale)
-                }
-            } else if ax >= ay {
-                if norm.x >= 0.0 {
-                    (p.y * scale, p.z * scale)
-                } else {
-                    (-p.y * scale, p.z * scale)
-                }
-            } else if norm.y >= 0.0 {
-                (-p.x * scale, p.z * scale)
-            } else {
-                (p.x * scale, p.z * scale)
+        let mut is_grain_face = false;
+        if let Some(g) = grain {
+            let dom_along_grain = match g {
+                'x' => ax >= ay && ax >= az,
+                'y' => ay >= ax && ay >= az,
+                _ => az >= ax && az >= ay,
             };
-            raw_uvs.push((u, v));
+            if !dom_along_grain {
+                is_grain_face = true;
+                for &vi in &f.verts {
+                    let p = verts[vi];
+                    let (u_c, v_c) = match g {
+                        'x' => (if az >= ay { p.y } else { p.z }, p.x),
+                        'y' => (if az >= ax { p.x } else { p.z }, p.y),
+                        _ => (if ax >= ay { p.y } else { p.x }, p.z),
+                    };
+                    raw_uvs.push((u_c * scale, v_c * scale));
+                }
+            }
+        }
+        if raw_uvs.is_empty() {
+            for &vi in &f.verts {
+                let p = verts[vi];
+                let (u, v) = if az >= ax && az >= ay {
+                    if norm.z >= 0.0 {
+                        (p.x * scale, p.y * scale)
+                    } else {
+                        (-p.x * scale, p.y * scale)
+                    }
+                } else if ax >= ay {
+                    if norm.x >= 0.0 {
+                        (p.y * scale, p.z * scale)
+                    } else {
+                        (-p.y * scale, p.z * scale)
+                    }
+                } else if norm.y >= 0.0 {
+                    (-p.x * scale, p.z * scale)
+                } else {
+                    (p.x * scale, p.z * scale)
+                };
+                raw_uvs.push((u, v));
+            }
         }
         let mut uvs = Vec::with_capacity(n);
         if let Some([u0, v0, u1, v1]) = atlas_rect {
@@ -3502,7 +3545,12 @@ pub fn box_uv_project_rect(
             let dv = (max_v - min_v).max(1e-9);
             for (u, v) in raw_uvs {
                 let nu = u0 + ((u - min_u) / du) * (u1 - u0);
-                let nv = v0 + ((v - min_v) / dv) * (v1 - v0);
+                let nv = if is_grain_face {
+                    // Preserve world-scale tiling along the grain axis!
+                    v0 + v
+                } else {
+                    v0 + ((v - min_v) / dv) * (v1 - v0)
+                };
                 uvs.push([nu as f32, nv as f32]);
             }
         } else {

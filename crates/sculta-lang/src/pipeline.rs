@@ -58,6 +58,7 @@ enum Tok {
     Pipe,
     Plus,
     Minus,
+    Arrow,
     Star,
     StarStar,
     Percent,
@@ -89,6 +90,7 @@ impl Tok {
             Tok::Pipe => "'|'".into(),
             Tok::Plus => "'+'".into(),
             Tok::Minus => "'-'".into(),
+            Tok::Arrow => "'->'".into(),
             Tok::Star => "'*'".into(),
             Tok::StarStar => "'**'".into(),
             Tok::Percent => "'%'".into(),
@@ -233,8 +235,13 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 i += 1;
             }
             '-' => {
-                out.push((Tok::Minus, line));
-                i += 1;
+                if i + 1 < chars.len() && chars[i + 1] == '>' {
+                    out.push((Tok::Arrow, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Minus, line));
+                    i += 1;
+                }
             }
             '*' => {
                 if i + 1 < chars.len() && chars[i + 1] == '*' {
@@ -346,6 +353,20 @@ type CachedChecks = (
 type PipeVal = (Val, Option<(bool, bool)>, CachedChecks);
 type CertifiedMesh = (PolyMesh, Option<(bool, bool)>, CachedChecks);
 
+#[derive(Clone)]
+pub(crate) struct LambdaDef {
+    params: Vec<String>,
+    toks: Arc<[(Tok, usize)]>,
+    body_start: usize,
+    body_end: usize,
+}
+
+impl std::fmt::Debug for LambdaDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Lambda(({}) -> ...)", self.params.join(", "))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Val {
     Num(f64),
@@ -357,6 +378,8 @@ pub(crate) enum Val {
     /// Shared with the scene part and the variable it came from, so reading a part into a
     /// boolean costs no copy of its mesh.
     Mesh(Arc<PolyMesh>),
+    /// First-class inline closure `(p, n) -> expr` or macro reference for `uv(fn=...)` / `vcolor(fn=...)` (#167).
+    Lambda(LambdaDef),
 }
 
 impl Val {
@@ -382,6 +405,11 @@ impl Val {
             Val::Mesh(m) => {
                 key.word(6);
                 key.mesh(m);
+            }
+            Val::Lambda(l) => {
+                key.word(7);
+                key.word(l.body_start as u64);
+                key.word(l.body_end as u64);
             }
         }
     }
@@ -562,10 +590,11 @@ fn mesh_list(items: Vec<Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
 }
 // Keep repeated string joins bounded across loops and macro calls in one evaluation.
 const MAX_JOIN_BYTES: usize = 16 * 1024 * 1024;
-const MAX_COMP_ITERS: usize = 512;
-const MAX_TOTAL_COMP_STEPS: usize = 8192;
+const MAX_COMP_ITERS: usize = 2048;
+const MAX_TOTAL_COMP_STEPS: usize = 32_768;
 const MAX_MACRO_DEPTH: usize = 16;
-const MAX_MACRO_CALLS: usize = 2048;
+const MAX_MACRO_CALLS: usize = 8192;
+const MAX_LAMBDA_EVALS: usize = 262_144;
 
 /// Count-like arguments must be whole non-negative integers.
 fn whole_count_named(v: f64, param: &str, ctx: &str) -> Result<usize, String> {
@@ -648,6 +677,7 @@ fn axis_letter(v: Option<&Val>, ctx: &str) -> Result<char, String> {
         Some(Val::Bool(b)) => b.to_string(),
         Some(Val::List(_)) => "a list".to_string(),
         Some(Val::Mesh(_)) => "a mesh".to_string(),
+        Some(Val::Lambda(_)) => "a function".to_string(),
     };
     Err(format!("{ctx}: invalid axis: got {got}, not x, y or z (quote the axis if a variable or part has that name)"))
 }
@@ -1336,7 +1366,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "interp", "interpolation", "steps", "subdivs", "rot", "rotate", "at", "center", "z0"],
-        "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"],
+        "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "open", "rot", "rotate", "at", "center", "z0"],
         "nurbs_surface" => &[
             "grid", "points", "pts", "ctrl", "weights", "degree_u", "deg_u", "degree_v", "deg_v",
             "tol", "tolerance", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate",
@@ -1381,7 +1411,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "camera" => &["eye", "at", "pos", "target", "look_at", "up", "fov", "fov_deg", "znear", "zfar", "name"],
         "light" => &["kind", "type", "at", "pos", "target", "look_at", "color", "intensity", "inner_cone", "outer_cone", "name"],
         "sun" => &["at", "pos", "dir", "target", "color", "intensity", "name"],
-        "box_uv" => &["mesh", "part", "scale", "s", "rect", "atlas"],
+        "box_uv" => &["mesh", "part", "scale", "s", "axis", "rect", "atlas"],
         "offset" => &["mesh", "part", "d", "dist", "distance", "offset"],
         "load_scene" => &["path", "yup", "frames"],
         "load_solid" => &["path", "yup"],
@@ -1409,7 +1439,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "repair" => &["weld_tol", "tol", "fill_holes", "fix_winding"],
         "hull" => &[],
         "merge" => &[],
-        "box_uv" => &["scale", "s", "rect", "atlas"],
+        "box_uv" => &["scale", "s", "axis", "rect", "atlas"],
         "offset" => &["d", "dist", "distance", "offset"],
         "fillet2d" => &["r", "radius", "segs", "segments"],
         "chamfer2d" => &["d", "dist", "distance"],
@@ -1459,12 +1489,12 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
             "mode", "axis", "path", "corners", "angle", "factor", "subdivs", "amount", "amp",
             "scale", "octaves", "seed",
         ],
-        "unwrap" | "uv" => &["angle", "margin"],
+        "unwrap" | "uv" => &["angle", "margin", "fn", "faces", "tag"],
         "tangents" => &["mode", "origin", "at", "axis"],
         "decal_anchor" | "anchor" => &["name", "size", "at", "origin", "normal", "up", "mode"],
         "vcolor" | "bake_color" => &[
             "color", "low", "high", "ramp", "axis", "sun", "shadow", "ambient", "steps", "ao",
-            "faces", "multiply",
+            "faces", "tag", "multiply", "fn",
         ],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
@@ -1535,7 +1565,7 @@ fn val_is_truthy(v: &Val) -> bool {
         Val::Num(n) => *n != 0.0,
         Val::Str(s) => !s.is_empty(),
         Val::List(xs) => !xs.is_empty(),
-        Val::BareAxis(_) | Val::Mesh(_) => true,
+        Val::BareAxis(_) | Val::Mesh(_) | Val::Lambda(_) => true,
     }
 }
 
@@ -2897,6 +2927,7 @@ impl<'a> Parser<'a> {
                         Val::Str(_) => unreachable!(),
                         Val::BareAxis(_) => "axis",
                         Val::Mesh(_) => "mesh",
+                        Val::Lambda(_) => "function",
                         Val::List(_) => unreachable!(),
                     };
                     return Err(format!(
@@ -2914,6 +2945,19 @@ impl<'a> Parser<'a> {
             Tok::Num(n) => Ok(Val::Num(n)),
             Tok::Str(s) => Ok(Val::Str(s)),
             Tok::LParen => {
+                // Check for inline lambda `(p, n) -> expr` or `(p) -> expr` (#167).
+                if let Some((params, after_arrow)) = self.try_peek_paren_lambda() {
+                    self.pos = after_arrow;
+                    let body_start = self.pos;
+                    let body_end = self.scan_lambda_body_end();
+                    self.pos = body_end;
+                    return Ok(Val::Lambda(LambdaDef {
+                        params,
+                        toks: Arc::clone(&self.toks),
+                        body_start,
+                        body_end,
+                    }));
+                }
                 if matches!(self.peek(), Tok::RParen) {
                     self.bump();
                     return Ok(Val::List(Vec::new()));
@@ -2952,6 +2996,19 @@ impl<'a> Parser<'a> {
                 Ok(Val::List(items))
             }
             Tok::Ident(id) => {
+                // Single-parameter inline lambda `p -> expr` (#167).
+                if matches!(self.peek(), Tok::Arrow) {
+                    self.bump(); // '->'
+                    let body_start = self.pos;
+                    let body_end = self.scan_lambda_body_end();
+                    self.pos = body_end;
+                    return Ok(Val::Lambda(LambdaDef {
+                        params: vec![id],
+                        toks: Arc::clone(&self.toks),
+                        body_start,
+                        body_end,
+                    }));
+                }
                 if matches!(self.peek(), Tok::LParen) {
                     let is_bool = is_boolean_op(&id) || is_smooth_boolean_op(&id);
                     if is_bool {
@@ -2986,6 +3043,13 @@ impl<'a> Parser<'a> {
                                 self.consumed_reads.push(id.clone());
                             }
                             Ok(Val::Mesh(Arc::clone(m)))
+                        } else if let Some(mdef) = self.macros.get(&id) {
+                            Ok(Val::Lambda(LambdaDef {
+                                params: mdef.params.iter().map(|p| p.name.clone()).collect(),
+                                toks: Arc::clone(&mdef.toks),
+                                body_start: mdef.body_start,
+                                body_end: mdef.body_end,
+                            }))
                         } else if matches!(id.as_str(), "x" | "y" | "z") {
                             Ok(Val::BareAxis(id))
                         } else if is_bare_selector_kw(id.as_str()) {
@@ -3361,6 +3425,127 @@ impl<'a> Parser<'a> {
             Ok(val)
         })();
 
+        for (pname, old) in shadowed.into_iter().rev() {
+            match old {
+                Some(v) => {
+                    self.vars.insert(pname, v);
+                }
+                None => {
+                    self.vars.remove(&pname);
+                }
+            }
+        }
+        self.toks = saved_toks;
+        self.pos = saved_pos;
+        self.macro_depth = self.macro_depth.saturating_sub(1);
+        result
+    }
+
+    /// Look ahead right after consuming `Tok::LParen` to see if the next tokens form
+    /// `ident [, ident]* ')' '->'`. Returns `(param_names, pos_after_arrow)` on match (#167).
+    fn try_peek_paren_lambda(&self) -> Option<(Vec<String>, usize)> {
+        let mut p = self.pos;
+        let mut params = Vec::new();
+        while let Some((tok, _)) = self.toks.get(p) {
+            match tok {
+                Tok::RParen => {
+                    if matches!(self.toks.get(p + 1), Some((Tok::Arrow, _))) {
+                        return Some((params, p + 2));
+                    }
+                    return None;
+                }
+                Tok::Ident(name) => {
+                    params.push(name.clone());
+                    p += 1;
+                    match self.toks.get(p) {
+                        Some((Tok::Comma, _)) => p += 1,
+                        Some((Tok::RParen, _)) => {}
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Scan tokens of an inline lambda body until the enclosing call/list/pipe delimiter at depth 0.
+    fn scan_lambda_body_end(&self) -> usize {
+        let mut p = self.pos;
+        let mut depth = 0i32;
+        while let Some((tok, _)) = self.toks.get(p) {
+            match tok {
+                Tok::LParen | Tok::LBracket => {
+                    depth += 1;
+                    p += 1;
+                }
+                Tok::RParen | Tok::RBracket => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    p += 1;
+                }
+                Tok::Comma | Tok::Pipe | Tok::Newline | Tok::Eof if depth == 0 => {
+                    break;
+                }
+                _ => p += 1,
+            }
+        }
+        p
+    }
+
+    fn resolve_callable(&self, val: &Val, ctx: &str) -> Result<LambdaDef, String> {
+        match val {
+            Val::Lambda(l) => Ok(l.clone()),
+            Val::Str(name) => {
+                if let Some(mdef) = self.macros.get(name) {
+                    Ok(LambdaDef {
+                        params: mdef.params.iter().map(|p| p.name.clone()).collect(),
+                        toks: Arc::clone(&mdef.toks),
+                        body_start: mdef.body_start,
+                        body_end: mdef.body_end,
+                    })
+                } else {
+                    Err(format!(
+                        "{ctx}: fn=\"{name}\" is not a defined macro (pass a lambda like fn=(p, n) -> ... or define `def {name}(p, n) = ...`)"
+                    ))
+                }
+            }
+            _ => Err(format!(
+                "{ctx}: fn= expects a lambda like `(p, n) -> ...` or a `def` function name"
+            )),
+        }
+    }
+
+    fn eval_lambda(&mut self, lam: &LambdaDef, args: &[Val], line: usize) -> Result<Val, String> {
+        if self.macro_depth >= MAX_MACRO_DEPTH {
+            return Err(format!(
+                "line {line}: lambda evaluation depth exceeds limit ({MAX_MACRO_DEPTH})"
+            ));
+        }
+        let saved_toks = std::mem::replace(&mut self.toks, Arc::clone(&lam.toks));
+        let saved_pos = self.pos;
+        self.macro_depth += 1;
+        let mut shadowed: Vec<(String, Option<Val>)> = Vec::with_capacity(lam.params.len());
+        let result: Result<Val, String> = (|| {
+            for (i, pname) in lam.params.iter().enumerate() {
+                if let Some(v) = args.get(i) {
+                    let old = self.vars.insert(pname.clone(), v.clone());
+                    shadowed.push((pname.clone(), old));
+                }
+            }
+            self.pos = lam.body_start;
+            let val = self.parse_pipe()?;
+            if self.pos != lam.body_end {
+                return Err(format!(
+                    "line {}: unexpected {} in lambda body",
+                    self.line(),
+                    self.peek().describe()
+                ));
+            }
+            Ok(val)
+        })();
         for (pname, old) in shadowed.into_iter().rev() {
             match old {
                 Some(v) => {
@@ -4863,13 +5048,33 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err(format!("{ctx}: rows must be a list of 3D point lists"));
                 }
-                let thickness = get_num_any(1, &["thickness", "t", "wall"], Some(0.02))?;
+                let open = kw
+                    .get("open")
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
+                let thickness = get_num_any(1, &["thickness", "t", "wall"], Some(if open { 0.0 } else { 0.02 }))?;
                 let wrap_u = kw.get_any(&["wrap_u", "closed"]).or(pos.get(2))
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?
                     .unwrap_or(false);
-                sculta_core::primitives::make_sheet(&grid, thickness, wrap_u, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                if open {
+                    if thickness > 1e-6 {
+                        return Err(format!(
+                            "{ctx}: open=true produces a single-sided zero-thickness sheet (pass t=0 or omit t)"
+                        ));
+                    }
+                    sculta_core::primitives::make_sheet_open(&grid, wrap_u, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                } else {
+                    if thickness.abs() <= 1e-6 {
+                        return Err(format!(
+                            "{ctx}: sheet thickness must be > 0 (or pass open=true for a single-sided open sheet outside --strict)"
+                        ));
+                    }
+                    sculta_core::primitives::make_sheet(&grid, thickness, wrap_u, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?
+                }
             }
             "facets" => {
                 let pts_val = kw.get_any(&["points", "pts", "verts"]).or(pos.first())
@@ -6195,7 +6400,11 @@ impl<'a> Parser<'a> {
                 "bevel" | "shell" | "extrude" | "inset" | "subsurf" | "subdiv" | "decimate" | "lod"
                     | "solidify" | "deform" | "unwrap" | "uv" | "repair" | "remesh" | "bisect" | "imprint"
             );
-        if !cacheable || !self.scene.has_op_cache() {
+        if !cacheable
+            || !self.scene.has_op_cache()
+            || kw.contains_key("fn")
+            || pos.iter().chain(kw.values()).any(|v| matches!(v, Val::Lambda(_)))
+        {
             return None;
         }
         let mut key = OpKeyBuilder::default();
@@ -6381,6 +6590,11 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(1.0);
+                let axis = kw
+                    .get("axis")
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .and_then(|s| s.chars().next());
                 let rect = if let Some(rv) = kw.get_any(&["rect", "atlas"]).or(pos.get(1)) {
                     match rv {
                         Val::List(v) if v.len() == 4 => Some([
@@ -6398,7 +6612,7 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
-                sculta_core::uv::box_uv_project_rect(&mut mesh, scale, rect)
+                sculta_core::uv::box_uv_project_ex(&mut mesh, scale, axis, rect)
                     .map_err(|e| format!("{ctx}: {e}"))?;
                 Ok(mesh)
             }
@@ -6957,13 +7171,16 @@ impl<'a> Parser<'a> {
                     .transpose()?
                     .unwrap_or(true);
                 warn_if_clamped_f64(self.scene, "smooth", "angle", angle, 0.0, 180.0);
-                mesh.smooth_angle_deg = Some(angle.clamp(0.0, 180.0));
-                mesh.weighted_normals = weighted;
+                let clamped = angle.clamp(0.0, 180.0);
+                mesh.smooth_angle_deg = if clamped > 0.0 { Some(clamped) } else { None };
+                mesh.weighted_normals = clamped > 0.0 && weighted;
+                mesh.set_smooth_spans(Vec::new());
                 Ok(mesh)
             }
             "flat" => {
                 mesh.smooth_angle_deg = None;
                 mesh.weighted_normals = false;
+                mesh.set_smooth_spans(Vec::new());
                 Ok(mesh)
             }
             "pivot" => {
@@ -7145,6 +7362,58 @@ impl<'a> Parser<'a> {
                 }
             }
             "unwrap" | "uv" => {
+                if let Some(fn_val) = kw.get("fn") {
+                    let lam = self.resolve_callable(fn_val, &ctx)?;
+                    let sel = kw
+                        .get_any(&["faces", "tag"])
+                        .map(|v| v.as_str(&ctx))
+                        .transpose()?
+                        .map(|s| FaceSelector::parse_simple(s).map_err(|e| format!("{ctx}: {e}")))
+                        .transpose()?;
+                    let (flat_n, offs) = mesh.compute_corner_normals_flat();
+                    let selected: Option<Vec<bool>> = sel.as_ref().map(|s| {
+                        let idxs = s.select(&mesh);
+                        let mut mask = vec![false; mesh.faces.len()];
+                        for fi in idxs {
+                            if fi < mask.len() {
+                                mask[fi] = true;
+                            }
+                        }
+                        mask
+                    });
+                    let mut eval_count = 0usize;
+                    for fi in 0..mesh.faces.len() {
+                        if let Some(ref mask) = selected {
+                            if !mask[fi] {
+                                continue;
+                            }
+                        }
+                        let n_verts = mesh.faces[fi].verts.len();
+                        let face_n = mesh.face_normal(fi);
+                        let mut uvs = Vec::with_capacity(n_verts);
+                        for ci in 0..n_verts {
+                            eval_count += 1;
+                            if eval_count > MAX_LAMBDA_EVALS {
+                                return Err(format!(
+                                    "{ctx}: fn= corner evaluation count exceeds limit ({MAX_LAMBDA_EVALS})"
+                                ));
+                            }
+                            let vi = mesh.faces[fi].verts[ci];
+                            let p = mesh.verts[vi];
+                            let n = flat_n.get(offs[fi] + ci).copied().unwrap_or(face_n);
+                            let p_val = Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]);
+                            let n_val = Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)]);
+                            let res = self.eval_lambda(&lam, &[p_val, n_val], line)?;
+                            let (u, v) = res.as_vec2(&ctx)?;
+                            if !u.is_finite() || !v.is_finite() {
+                                return Err(format!("{ctx}: fn= returned non-finite UV ({u}, {v})"));
+                            }
+                            uvs.push([u as f32, v as f32]);
+                        }
+                        mesh.faces[fi].uvs = uvs;
+                    }
+                    return Ok(mesh);
+                }
                 let angle = kw.get("angle").or(pos.first())
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
@@ -7215,6 +7484,74 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "vcolor" | "bake_color" => {
+                if let Some(fn_val) = kw.get("fn") {
+                    let lam = self.resolve_callable(fn_val, &ctx)?;
+                    let sel = kw
+                        .get_any(&["faces", "tag"])
+                        .map(|v| v.as_str(&ctx))
+                        .transpose()?
+                        .map(|s| FaceSelector::parse_simple(s).map_err(|e| format!("{ctx}: {e}")))
+                        .transpose()?;
+                    let multiply = kw
+                        .get("multiply")
+                        .map(|v| v.as_bool(&ctx))
+                        .transpose()?
+                        .unwrap_or(false);
+                    let (flat_n, offs) = mesh.compute_corner_normals_flat();
+                    let selected: Option<Vec<bool>> = sel.as_ref().map(|s| {
+                        let idxs = s.select(&mesh);
+                        let mut mask = vec![false; mesh.faces.len()];
+                        for fi in idxs {
+                            if fi < mask.len() {
+                                mask[fi] = true;
+                            }
+                        }
+                        mask
+                    });
+                    let mut eval_count = 0usize;
+                    for fi in 0..mesh.faces.len() {
+                        if let Some(ref mask) = selected {
+                            if !mask[fi] {
+                                continue;
+                            }
+                        }
+                        let n_verts = mesh.faces[fi].verts.len();
+                        let face_n = mesh.face_normal(fi);
+                        let existing = mesh.faces[fi].colors.clone();
+                        let mut cols = Vec::with_capacity(n_verts);
+                        for ci in 0..n_verts {
+                            eval_count += 1;
+                            if eval_count > MAX_LAMBDA_EVALS {
+                                return Err(format!(
+                                    "{ctx}: fn= corner evaluation count exceeds limit ({MAX_LAMBDA_EVALS})"
+                                ));
+                            }
+                            let vi = mesh.faces[fi].verts[ci];
+                            let p = mesh.verts[vi];
+                            let n = flat_n.get(offs[fi] + ci).copied().unwrap_or(face_n);
+                            let p_val = Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]);
+                            let n_val = Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)]);
+                            let res = self.eval_lambda(&lam, &[p_val, n_val], line)?;
+                            let mut c = res.as_rgba(&ctx)?;
+                            for ch in &mut c {
+                                *ch = ch.clamp(0.0, 1.0);
+                            }
+                            if multiply {
+                                if let Some(&prev) = existing.get(ci) {
+                                    c = [
+                                        c[0] * prev[0],
+                                        c[1] * prev[1],
+                                        c[2] * prev[2],
+                                        c[3] * prev[3],
+                                    ];
+                                }
+                            }
+                            cols.push(c);
+                        }
+                        mesh.faces[fi].colors = cols;
+                    }
+                    return Ok(mesh);
+                }
                 let mut params = sculta_core::ops::VColorParams::default();
                 if let Some(cv) = kw.get("color").or(pos.first()) {
                     let c = cv.as_rgba(&ctx)?;

@@ -254,7 +254,7 @@ pub struct SmoothSpan {
 
 impl SmoothSpan {
     #[inline]
-    fn same_policy(
+    pub(crate) fn same_policy(
         a: (Option<f64>, bool),
         b: (Option<f64>, bool),
     ) -> bool {
@@ -1049,15 +1049,17 @@ impl PolyMesh {
             .map_or(&[], |m| m.smooth_spans.as_slice())
     }
 
-    /// True if any face in this mesh uses smooth shading (`smooth_angle_deg.is_some()`).
+    /// True if any face in this mesh uses smooth shading (`smooth_angle_deg > 0`).
     #[inline]
     #[must_use]
     pub fn has_any_smooth(&self) -> bool {
         let spans = self.smooth_spans();
         if spans.is_empty() {
-            self.smooth_angle_deg.is_some()
+            self.smooth_angle_deg.is_some_and(|a| a > 0.0)
         } else {
-            spans.iter().any(|s| s.smooth_angle_deg.is_some())
+            spans
+                .iter()
+                .any(|s| s.smooth_angle_deg.is_some_and(|a| a > 0.0))
         }
     }
 
@@ -1430,7 +1432,9 @@ impl PolyMesh {
                     .map_or((self.smooth_angle_deg, self.weighted_normals), |s| {
                         (s.smooth_angle_deg, s.weighted_normals)
                     });
-                let ct = ang.map(|deg| deg.clamp(0.0, 180.0).to_radians().cos());
+                let ct = ang
+                    .filter(|&deg| deg > 0.0)
+                    .map(|deg| deg.clamp(0.0, 180.0).to_radians().cos());
                 if ct.is_some() {
                     any_s = true;
                     if wt {
@@ -1445,6 +1449,7 @@ impl PolyMesh {
         } else {
             let ct = self
                 .smooth_angle_deg
+                .filter(|&deg| deg > 0.0)
                 .map(|deg| deg.clamp(0.0, 180.0).to_radians().cos());
             let wt = self.weighted_normals;
             (
