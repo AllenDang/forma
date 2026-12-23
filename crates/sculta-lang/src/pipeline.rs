@@ -5593,7 +5593,7 @@ impl<'a> Parser<'a> {
                 // the angle for bend and twist and the factor for taper. Any other mode is left unchecked
                 // so that deform_simple reports it as unknown.
                 let slots: Option<&[&str]> = match mode.to_lowercase().as_str() {
-                    "curve" => Some(&["mode", "path", "axis"]),
+                    "curve" => Some(&["mode", "path", "axis", "subdivs"]),
                     "lattice" => Some(&["mode", "corners"]),
                     "bend" | "twist" => Some(&["mode", "axis", "angle"]),
                     "taper" => Some(&["mode", "axis", "factor"]),
@@ -5610,8 +5610,21 @@ impl<'a> Parser<'a> {
                             .ok_or(format!("{ctx}: deform('curve') missing path=[(x,y,z),...]"))?
                             .as_vec3_list(&ctx)?;
                         let axis = axis_letter(kw.get("axis").or_else(|| pos.get(2)), &ctx)?;
-                        sculta_core::deform::deform_curve(&mesh, &path, axis, op_id)
-                            .map_err(|e| format!("{ctx}: {e}"))
+                        let subdivs = if let Some(v) = kw.get("subdivs").or_else(|| pos.get(3)) {
+                            let n = v.as_num(&ctx)?;
+                            if !n.is_finite() || n < 1.0 {
+                                return Err(format!(
+                                    "{ctx}: deform('curve') requires subdivs >= 1 (got {n})"
+                                ));
+                            }
+                            n.round() as usize
+                        } else {
+                            1
+                        };
+                        sculta_core::deform::deform_curve_subdivs(
+                            &mesh, &path, axis, subdivs, op_id,
+                        )
+                        .map_err(|e| format!("{ctx}: {e}"))
                     }
                     "lattice" => {
                         let pts = kw

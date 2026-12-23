@@ -1339,7 +1339,9 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
     let top_f: smallvec::SmallVec<[usize; 4]> = top.iter().copied().collect();
     m.add_face(top_f, op_id, Some("top"));
     m.ensure_outward_winding();
-    for fi in 0..m.faces.len() {
+    let (z_lo, z_hi) = if z0 <= z1 { (z0, z1) } else { (z1, z0) };
+    crate::curves::tag_extrude_2d_loop_surfaces(&mut m, &pts, 0, z_lo, z_hi);
+    for fi in n..m.faces.len() {
         let fnrm = m.face_normal(fi);
         if fnrm.len_sq() > 0.5 {
             let p0 = m.verts[m.faces[fi].verts[0]];
