@@ -1222,7 +1222,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "loft" => &["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "interp", "interpolation", "steps", "subdivs", "rot", "rotate", "at", "center", "z0"],
         "sheet" => &["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"],
         "facets" => &["points", "pts", "verts", "faces", "thickness", "t", "wall", "offset", "tags", "rot", "rotate", "at", "center", "z0"],
-        "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
+        "thread" | "helix" => &["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "major", "minor", "pitch", "p", "turns", "n", "length", "h", "height", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "scales", "cap", "twist", "twist_deg", "up", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "gear" => &["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"],
@@ -1245,7 +1245,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
 
 fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
     Some(match op_name {
-        "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at"],
+        "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at", "rot", "rotate"],
         "smooth_add" | "sadd" | "smooth_cut" | "scut" | "smooth_intersect" | "sintersect" => {
             &["other", "b", "r", "radius", "k", "voxel_size", "size", "at"]
         }
@@ -1255,7 +1255,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "offset2d" => &["d", "delta", "dist", "join", "segs", "segments"],
         "union2d" | "cut2d" | "intersect2d" => &["other", "b"],
         "extrude2d" => &["z0", "z1", "holes", "rot", "rotate", "at", "center"],
-        "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments", "shape"],
+        "bevel" => &["edges", "select", "w", "width", "r", "radius", "segs", "segments", "shape"],
         "shell" => &["t", "thickness", "wall", "open_top"],
         "extrude" => &["faces", "dist", "d"],
         "inset" => &["faces", "amt", "amount", "depth"],
@@ -4003,11 +4003,91 @@ impl<'a> Parser<'a> {
                 .map_err(|e| format!("{ctx}: {e}"))?
             }
             "thread" | "helix" => {
-                let r_min = get_num_any(0, &["r_minor", "r_min", "r_in", "r0", "r"], None)?;
-                let r_maj =
-                    get_num_any(1, &["r_major", "r_maj", "r_out", "r1"], Some(r_min * 1.15))?;
-                let pitch = get_num_any(2, &["pitch", "p"], Some(r_min * 0.3))?;
-                let turns = get_num_any(3, &["turns", "n"], Some(4.0))?;
+                // Support both canonical radius+turns form (`thread(r_min, r_maj, pitch, turns)`)
+                // and metric diameter+length form (`thread(major=10, pitch=1.5, length=24)` #859).
+                let has_major_diam = kw.contains_key("major");
+                let has_minor_diam = kw.contains_key("minor");
+                let (r_min, r_maj, pitch) = if has_major_diam || has_minor_diam {
+                    let r_maj_opt = match kw.get("major") {
+                        Some(v) => Some(v.as_num(&ctx)? * 0.5),
+                        None => kw
+                            .get("r_major")
+                            .or_else(|| kw.get("r_maj"))
+                            .or_else(|| kw.get("r_out"))
+                            .or_else(|| kw.get("r1"))
+                            .or_else(|| pos.get(1))
+                            .map(|v| v.as_num(&ctx))
+                            .transpose()?,
+                    };
+                    let r_min_opt = match kw.get("minor") {
+                        Some(v) => Some(v.as_num(&ctx)? * 0.5),
+                        None => kw
+                            .get("r_minor")
+                            .or_else(|| kw.get("r_min"))
+                            .or_else(|| kw.get("r_in"))
+                            .or_else(|| kw.get("r0"))
+                            .or_else(|| kw.get("r"))
+                            .or_else(|| pos.first())
+                            .map(|v| v.as_num(&ctx))
+                            .transpose()?,
+                    };
+                    let r_maj = match (r_maj_opt, r_min_opt) {
+                        (Some(rm), _) => rm,
+                        (None, Some(rn)) => rn * 1.15,
+                        (None, None) => {
+                            return Err(format!("{ctx}: missing thread major/minor radius or diameter"));
+                        }
+                    };
+                    let pitch = match kw.get("pitch").or_else(|| kw.get("p")).or_else(|| pos.get(2)) {
+                        Some(v) => v.as_num(&ctx)?,
+                        None => r_min_opt.unwrap_or(r_maj * 0.85) * 0.3,
+                    };
+                    let r_min = match r_min_opt {
+                        Some(rn) => rn,
+                        // ISO 68-1 metric thread depth = (5/8) * (sqrt(3)/2) * pitch ≈ 0.541266 * pitch
+                        None => {
+                            let derived = r_maj - 0.541_265_877_365 * pitch;
+                            if !derived.is_finite() || derived <= 1e-6 {
+                                return Err(format!(
+                                    "{ctx}: thread pitch ({pitch}) is too large for major diameter ({})",
+                                    r_maj * 2.0
+                                ));
+                            }
+                            derived
+                        }
+                    };
+                    (r_min, r_maj, pitch)
+                } else {
+                    let r_min = get_num_any(0, &["r_minor", "r_min", "r_in", "r0", "r"], None)?;
+                    let r_maj = get_num_any(
+                        1,
+                        &["r_major", "r_maj", "r_out", "r1"],
+                        Some(r_min * 1.15),
+                    )?;
+                    let pitch = get_num_any(2, &["pitch", "p"], Some(r_min * 0.3))?;
+                    (r_min, r_maj, pitch)
+                };
+                let turns = if let Some(v) = kw
+                    .get("turns")
+                    .or_else(|| kw.get("n"))
+                    .or_else(|| pos.get(3))
+                {
+                    v.as_num(&ctx)?
+                } else if let Some(v) = kw
+                    .get("length")
+                    .or_else(|| kw.get("h"))
+                    .or_else(|| kw.get("height"))
+                {
+                    let len = v.as_num(&ctx)?;
+                    if !len.is_finite() || len <= 1e-6 || !pitch.is_finite() || pitch <= 1e-6 {
+                        return Err(format!(
+                            "{ctx}: thread length ({len}) and pitch ({pitch}) must be positive"
+                        ));
+                    }
+                    len / pitch
+                } else {
+                    4.0
+                };
                 let segs = whole_count(get_num_any(4, &["segs", "segments"], Some(28.0))?, &ctx)?;
                 warn_if_clamped(self.scene, "thread", "segs", segs, 12, 96);
                 if turns.is_finite() && turns * sculta_core::primitives::THREAD_RINGS_PER_PITCH as f64 > sculta_core::primitives::THREAD_MAX_RINGS as f64 {
@@ -4965,6 +5045,17 @@ impl<'a> Parser<'a> {
             .map_err(|e| format!("{ctx}: {e}"))?;
             others = vec![u];
         }
+        let rot = match kw.get("rot").or_else(|| kw.get("rotate")) {
+            Some(v) => Some(v.as_vec3(&ctx)?),
+            None => None,
+        };
+        if let Some(r) = rot {
+            if r.len_sq() > 1e-12 {
+                for o in &mut others {
+                    o.rotate_deg(r.x, r.y, r.z);
+                }
+            }
+        }
         let placements = if let Some(at) = kw.get("at") {
             let pts = at.as_vec3_list(&ctx)?;
             // Lists of tools are nonempty. Each placement uses every tool in the batch.
@@ -5070,24 +5161,27 @@ impl<'a> Parser<'a> {
         let op_id = self.scene.next_op();
         match op_name {
             "bevel" => {
-                let sel_s = kw
-                    .get("edges")
+                let kw_sel = kw.get("edges").or_else(|| kw.get("select"));
+                let sel_s = kw_sel
                     .or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing edges selector"))?
                     .as_str(&ctx)?;
                 let sel = EdgeSelector::parse_simple(sel_s).map_err(|e| format!("{ctx}: {e}"))?;
+                // When edges/select is passed by keyword (e.g. `bevel(4, select="vertical")`),
+                // positional args start at width instead of edges (#859).
+                let w_pos = if kw_sel.is_some() { 0 } else { 1 };
                 let w = kw
                     .get("w")
                     .or_else(|| kw.get("width"))
                     .or_else(|| kw.get("r"))
                     .or_else(|| kw.get("radius"))
-                    .or_else(|| pos.get(1))
+                    .or_else(|| pos.get(w_pos))
                     .ok_or(format!("{ctx}: missing width"))?
                     .as_num(&ctx)?;
                 let segs = whole_count(
                     kw.get("segs")
                         .or_else(|| kw.get("segments"))
-                        .or_else(|| pos.get(2))
+                        .or_else(|| pos.get(w_pos + 1))
                         .map(|v| v.as_num(&ctx))
                         .transpose()?
                         .unwrap_or(1.0),
@@ -5095,7 +5189,7 @@ impl<'a> Parser<'a> {
                 )?;
                 let shape = kw
                     .get("shape")
-                    .or_else(|| pos.get(3))
+                    .or_else(|| pos.get(w_pos + 2))
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(0.5);

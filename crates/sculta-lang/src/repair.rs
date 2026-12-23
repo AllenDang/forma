@@ -271,9 +271,20 @@ fn drop_import_line(line: &str, _err: &str) -> Option<Rewrite> {
     is_import.then(|| (String::new(), None))
 }
 
-/// `// comment` → `# comment`.
-fn slash_comment(line: &str, _err: &str) -> Option<Rewrite> {
+/// Trailing `// comment` → `# comment` (skip floor-division syntax/arithmetic errors and
+/// lines where the parser already explained `//` vs `#`).
+fn slash_comment(line: &str, err: &str) -> Option<Rewrite> {
+    if err.contains("arithmetic:")
+        || err.contains("start comments with '#'")
+        || err.contains("unexpected '//'")
+        || err.contains("unexpected end of input")
+    {
+        return None;
+    }
     let i = find_outside_strings(line, "//")?;
+    if line[i + 2..].trim().is_empty() {
+        return None;
+    }
     Some((format!("{}#{}", &line[..i], &line[i + 2..]), None))
 }
 

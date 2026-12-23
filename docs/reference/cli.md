@@ -33,6 +33,7 @@ Run `sculta spec` for the language reference.
 | `--strict` | Enabled | Yes | Yes | Enforce watertightness, zero non-manifold edges, finite vertices, and non-degenerate volume. |
 | `--no-strict` | Disabled | Yes | Yes | Disable strict invariant rejection and exit code `3`. |
 | `--critique` | Disabled | Yes | Yes | Append deterministic craftsmanship lint & assembly contact diagnostics. |
+| `--profile <general\|mechanical\|print>` | `general` | Yes | Yes | Select lint threshold profile (`general`, `mechanical`, or `print`) for `lint` and `eval --critique`. |
 | `--json` | Disabled | Yes | Yes | Print full `Observation` JSON to stdout instead of compact text. |
 | `--pivot <origin\|center\|base>` | `origin` | Yes | Yes | Default glTF node origin for every part (`.glb`/`.blend`): geometry is written relative to the pivot and the node is translated to it, so world placement is unchanged. `base` is the bottom centre engines expect. A script `pivot(...)` statement or `part \| pivot(...)` overrides it. Part pivots disable mesh deduplication. [Group origins](language-and-formats.md#group-origins-in-scene-glbs) are independent. |
 | `--smooth <deg>` | `35` | Yes | Yes | Auto-smooth angle for parts that never call `smooth()` / `flat()` (`0` = flat). A script `smooth(...)` / `flat()` statement overrides it. |
@@ -109,7 +110,7 @@ Convert 3D/2D assets and `.sculta` scripts across 20 formats:
 Thresholds appear in the order `general` (default), `mechanical` and `print`. Select a profile with `--profile`.
 
 Even a clean `sculta lint --profile print` report can miss an unsupported shelf.
-Use [`sculta-print check part.sculta`](../../contribute/sculta-print.md) to check overhangs, bridges, cantilevers and bed adhesion.
+Use the opt-in native Rust addon [`sculta-print`](../../contribute/sculta-print.md) (`cargo build --release -p sculta-print`, separate from the `sculta-3d` npm package) — e.g. `sculta-print check part.sculta` — to check overhangs, bridges, cantilevers and bed adhesion.
 
 | Code | Severity | Reported when |
 | --- | --- | --- |

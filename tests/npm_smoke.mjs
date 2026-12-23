@@ -521,8 +521,11 @@ section(flange, 0.0)
     assert.ok(result.stdout.includes(expected), result.stdout);
     assert.doesNotMatch(
       result.stdout,
-      /--no-fs|--allow-import-dir|--fs-root|--profile|--contact-tolerance|--report-disjoint|--camera/
+      /--no-fs|--allow-import-dir|--fs-root|--contact-tolerance|--report-disjoint|--camera/
     );
+    if (command === "eval" || command === "lint") {
+      assert.ok(result.stdout.includes("--profile"), result.stdout);
+    }
   }
   for (const [args, expected] of [
     [["help", "bogus"], ["unknown subcommand 'bogus'", "sculta --help"]],
