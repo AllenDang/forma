@@ -59,15 +59,8 @@ jobs:
           mkdir -p "$deb_root/DEBIAN" "$deb_root/usr/bin"
           install -m 0755 "$out/sculta" "$deb_root/usr/bin/sculta"
           install -m 0755 "$out/sculta-mcp" "$deb_root/usr/bin/sculta-mcp"
-          cat > "$deb_root/DEBIAN/control" <<EOF
-Package: sculta
-Version: ${pkg_ver}
-Section: graphics
-Priority: optional
-Architecture: ${{ matrix.deb_arch }}
-Maintainer: Sculta Maintainers <https://github.com/wrong-nebula/sculta>
-Description: Pure-Rust headless 3D polyhedral modeling engine and MCP server
-EOF
+          printf 'Package: sculta\nVersion: %s\nSection: graphics\nPriority: optional\nArchitecture: %s\nMaintainer: Sculta Maintainers <https://github.com/wrong-nebula/sculta>\nDescription: Pure-Rust headless 3D polyhedral modeling engine and MCP server\n' \
+            "$pkg_ver" "${{ matrix.deb_arch }}" > "$deb_root/DEBIAN/control"
           dpkg-deb --build "$deb_root" "sculta_${pkg_ver}_${{ matrix.deb_arch }}.deb"
 
           sha256sum sculta-*.tar.gz sculta-sandbox-*.zip sculta_*.deb > "sculta-linux-${{ matrix.arch }}-musl.sha256"
