@@ -248,7 +248,7 @@ fn statement_level_for_gives_actionable_comprehension_error() {
     // Colons outside statement-level `for` headers and slice brackets still fail cleanly.
     assert!(err("def f() = 1:2").contains("unexpected character ':'"));
     assert!(err("xs = [1:2 for x in [0]]").contains("unexpected ':'"));
-    assert!(err("for x in [1:2]:\n    a = box(1, 1, 1)").contains("unexpected"));
+    assert!(err("for x in [1:2]:\n    a = box(1, 1, 1)").contains("[expr for x in"));
 }
 
 #[test]
