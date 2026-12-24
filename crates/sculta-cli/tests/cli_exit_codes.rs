@@ -247,14 +247,14 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     let dir = std::env::temp_dir().join(format!("sculta_render_draw_ext_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
-    // --render always writes PNG and --draw always writes SVG, so any other name is a usage error.
+    // --render writes PNG and --draw writes SVG/PDF/DXF, so any other extension is a usage error.
     let cases: Vec<(Vec<String>, &str, &str)> = vec![
         (vec!["eval".into(), "--render".into(), p("shot.jpg")], "--render expects a .png path", "shot.jpg"),
         (vec!["eval".into(), "--render".into(), p("shot")], "--render expects a .png path", "shot"),
-        (vec!["eval".into(), "--draw".into(), p("sheet.png")], "--draw expects a .svg path", "sheet.png"),
-        (vec!["eval".into(), "--scene".into(), "--draw".into(), p("scene.pdf")], "--draw expects a .svg path", "scene.pdf"),
+        (vec!["eval".into(), "--draw".into(), p("sheet.png")], "--draw expects a .svg, .pdf, or .dxf path", "sheet.png"),
+        (vec!["eval".into(), "--scene".into(), "--draw".into(), p("scene.jpg")], "--draw expects a .svg, .pdf, or .dxf path", "scene.jpg"),
         (vec!["render".into(), "--out".into(), p("r.jpg")], "--out expects a .png path", "r.jpg"),
-        (vec!["draw".into(), "--out".into(), p("d.png")], "--out expects a .svg path", "d.png"),
+        (vec!["draw".into(), "--out".into(), p("d.png")], "--out expects a .svg, .pdf, or .dxf path", "d.png"),
     ];
     for (args, msg, file) in cases {
         let args: Vec<&str> = args.iter().map(String::as_str).chain(["-"]).collect();
@@ -264,7 +264,7 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
         assert!(!dir.join(file).exists(), "{args:?} still wrote {file}");
     }
 
-    // The matching extension is accepted in any case.
+    // The matching extensions are accepted in any case (including vector .pdf blueprints, #338).
     let (code, _, stderr) = run_sculta(
         &["eval", "--render", &p("ok.PNG"), "--draw", &p("ok.Svg"), "-"],
         "a = box(1, 1, 1)\n",
@@ -272,6 +272,12 @@ fn render_and_draw_paths_with_the_wrong_extension_are_rejected() {
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(std::fs::read(dir.join("ok.PNG")).unwrap().starts_with(b"\x89PNG"));
     assert!(std::fs::read_to_string(dir.join("ok.Svg")).unwrap().contains("<svg"));
+    let (code_pdf, _, stderr_pdf) = run_sculta(
+        &["eval", "--draw", &p("ok.PDF"), "-"],
+        "a = box(1, 1, 1)\n",
+    );
+    assert_eq!(code_pdf, 0, "stderr={stderr_pdf}");
+    assert!(std::fs::read(dir.join("ok.PDF")).unwrap().starts_with(b"%PDF-1.4"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
